@@ -1,0 +1,255 @@
+"""Self-contained Python scripts executed inside the offline task container."""
+
+from __future__ import annotations
+
+import base64
+
+
+def wrap_python_cmd(script: str, *args: str) -> str:
+  """Encodes a Python script in base64 for safe execution via bash."""
+  b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
+  quoted_args = " ".join(f'"{a}"' for a in args)
+  return (
+      f"python3 -c \"import base64,sys; exec(base64.b64decode('{b64}').decode())\" "
+      f"{quoted_args}"
+  ).strip()
+
+
+PROFILE_SCRIPT = r'''
+import csv, json, os, re, sys, zipfile
+import xml.etree.ElementTree as ET
+
+root = sys.argv[1] if len(sys.argv) > 1 else "."
+rev_re = re.compile(r"(?:rev(?:ision)?[\s._-]*([A-Z0-9]+)|_r(\d+))", re.I)
+
+files = []
+for dirpath, dirnames, filenames in os.walk(root):
+  dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+  for fn in sorted(filenames):
+    if fn.startswith("."):
+      continue
+    p = os.path.join(dirpath, fn)
+    rel = os.path.relpath(p, root)
+    try:
+      sz = os.path.getsize(p)
+    except OSError:
+      sz = 0
+    files.append((rel, sz, p))
+
+print(f"# Workspace Manifest ({len(files)} files)")
+revs = []
+for rel, sz, _ in files:
+  m = rev_re.search(rel)
+  if m:
+    revs.append((rel, m.group(1) or m.group(2)))
+if revs:
+  print("\n## Revision-Tagged Files (verify latest before using)")
+  for rel, rv in revs[:30]:
+    print(f"- {rel} [REV={rv}]")
+
+print("\n## File Inventory")
+for rel, sz, p in files[:120]:
+  ext = os.path.splitext(rel)[1].lower()
+  extra = ""
+  if ext == ".csv":
+    try:
+      with open(p, "r", encoding="utf-8", errors="replace") as f:
+        r = csv.reader(f)
+        hdr = next(r, [])
+      extra = f" | cols={hdr[:8]}"
+    except Exception:
+      pass
+  elif ext == ".xlsx":
+    try:
+      with zipfile.ZipFile(p) as z:
+        wb = ET.fromstring(z.read("xl/workbook.xml"))
+        sheets = [e.attrib.get("name", "") for e in wb.iter() if e.tag.endswith("sheet")]
+      extra = f" | sheets={sheets[:10]}"
+    except Exception:
+      pass
+  elif ext == ".pdf":
+    try:
+      with open(p, "rb") as f:
+        data = f.read(2_000_000)
+      pages = len(re.findall(rb"/Type\s*/Page\b", data))
+      if pages:
+        extra = f" | ~pages={pages}"
+    except Exception:
+      pass
+  print(f"- {rel} ({sz} B){extra}")
+if len(files) > 120:
+  print(f"... ({len(files) - 120} more files)")
+'''
+
+
+INSPECT_PDF_SCRIPT = r'''
+import re, sys
+
+path = sys.argv[1]
+query = sys.argv[2] if len(sys.argv) > 2 else ""
+max_pages = int(sys.argv[3]) if len(sys.argv) > 3 else 10
+
+pages_text = []
+try:
+  import fitz
+  doc = fitz.open(path)
+  total = len(doc)
+  for i, page in enumerate(doc, 1):
+    pages_text.append((i, page.get_text("text")))
+except Exception:
+  try:
+    from pypdf import PdfReader
+    reader = PdfReader(path)
+    total = len(reader.pages)
+    for i, page in enumerate(reader.pages, 1):
+      pages_text.append((i, page.extract_text() or ""))
+  except Exception as e:
+    print(f"PDF extraction unavailable ({e}); try pdftotext via bash.")
+    sys.exit(0)
+
+print(f"PDF: {path} | Total pages: {total}")
+if query:
+  pat = re.compile(re.escape(query), re.I)
+  hits = 0
+  for pno, txt in pages_text:
+    for line in txt.splitlines():
+      if pat.search(line):
+        print(f"[p.{pno}] {line.strip()[:220]}")
+        hits += 1
+        if hits >= 40:
+          print("... (truncated at 40 hits)")
+          sys.exit(0)
+  if hits == 0:
+    print(f"No matches for {query!r}.")
+else:
+  for pno, txt in pages_text[:max_pages]:
+    snippet = " ".join(txt.split())[:300]
+    print(f"[p.{pno}] {snippet}")
+'''
+
+
+QUERY_SHEET_SCRIPT = r'''
+import csv, sys
+
+path = sys.argv[1]
+sheet_name = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else None
+max_rows = int(sys.argv[3]) if len(sys.argv) > 3 else 40
+
+if path.lower().endswith(".csv"):
+  with open(path, "r", encoding="utf-8", errors="replace") as f:
+    reader = csv.reader(f)
+    for i, row in enumerate(reader, 1):
+      if i > max_rows:
+        print(f"... (truncated at {max_rows} rows)")
+        break
+      print(f"R{i}: {row[:15]}")
+  sys.exit(0)
+
+try:
+  import openpyxl
+  wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+  print(f"Sheets: {wb.sheetnames}")
+  target = sheet_name if sheet_name in wb.sheetnames else wb.sheetnames[0]
+  ws = wb[target]
+  print(f"--- Sheet: {target} ---")
+  for i, row in enumerate(ws.iter_rows(values_only=True), 1):
+    if i > max_rows:
+      print(f"... (truncated at {max_rows} rows)")
+      break
+    if any(v is not None for v in row):
+      print(f"R{i}: {[v for v in row[:15]]}")
+except Exception as e:
+  print(f"Sheet inspection error: {e}")
+'''
+
+
+UNIT_AUDIT_SCRIPT = r'''
+import ast, re, sys
+
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8", errors="replace") as f:
+  src = f.read()
+
+issues = []
+try:
+  tree = ast.parse(src, filename=path)
+except SyntaxError as e:
+  print(f"FAIL: SyntaxError at line {e.lineno}: {e.msg}")
+  sys.exit(1)
+
+si_tokens = re.findall(r"(?:^|[\s_(\[.])(mm|cm|m|km|kg|kN|MPa|GPa|Pa|kW|MW|celsius|kelvin)(?:$|[^a-zA-Z0-9])", src)
+imp_tokens = re.findall(r"(?:^|[\s_(\[.])(inch|inches|ft|feet|kip|kips|ksi|psi|psf|lbf|lbm|btu|fahrenheit)(?:$|[^a-zA-Z0-9])", src, re.I)
+if si_tokens and imp_tokens:
+  issues.append(
+      f"MIXED_UNITS: Both SI ({sorted(set(si_tokens))[:5]}) and Imperial ({sorted(set(imp_tokens))[:5]}) terms appear; verify explicit conversion factors."
+  )
+
+uses_pint = "pint" in src or "UnitRegistry" in src
+magic_consts = []
+for node in ast.walk(tree):
+  if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Mult, ast.Div)):
+    for side in (node.left, node.right):
+      if isinstance(side, ast.Constant) and isinstance(side.value, (int, float)):
+        if side.value not in (0, 1, 2, 0.5, 100, 1000, -1):
+          magic_consts.append((getattr(node, "lineno", 0), side.value))
+
+if magic_consts and not uses_pint:
+  sample = ", ".join(f"L{ln}:{val}" for ln, val in magic_consts[:8])
+  issues.append(
+      f"UNANNOTATED_CONSTANTS: {len(magic_consts)} non-trivial numeric factors in * or / without pint ({sample}). Add inline unit comments or pint."
+  )
+
+if issues:
+  print("UNIT_AUDIT_WARNINGS:")
+  for it in issues:
+    print(f"- {it}")
+else:
+  print(f"UNIT_AUDIT_OK: {path} (pint={uses_pint})")
+'''
+
+
+DETERMINISTIC_GATE_SCRIPT = r'''
+import json, os, re, sys
+
+root = sys.argv[1] if len(sys.argv) > 1 else "."
+bad_tokens = re.compile(r"\b(TODO|TBD|FIXME|PLACEHOLDER)\b|nan\b|inf\b", re.I)
+
+deliverables = []
+empty_files = []
+flagged = []
+
+for dirpath, dirnames, filenames in os.walk(root):
+  dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+  for fn in sorted(filenames):
+    if fn.startswith("."):
+      continue
+    p = os.path.join(dirpath, fn)
+    rel = os.path.relpath(p, root)
+    try:
+      sz = os.path.getsize(p)
+    except OSError:
+      continue
+    if sz == 0:
+      empty_files.append(rel)
+    deliverables.append((rel, sz))
+    ext = os.path.splitext(rel)[1].lower()
+    if ext in (".md", ".txt", ".json", ".csv", ".py", ".yaml", ".yml") and sz < 512_000:
+      try:
+        txt = open(p, "r", encoding="utf-8", errors="replace").read()
+        m = bad_tokens.search(txt)
+        if m and rel != "constraints.json":
+          flagged.append((rel, m.group(0)))
+      except Exception:
+        pass
+
+print(f"Files in workspace: {len(deliverables)}")
+if empty_files:
+  print(f"EMPTY_FILES: {empty_files[:10]}")
+if flagged:
+  print(f"PLACEHOLDER_OR_NAN_HITS: {flagged[:10]}")
+cpath = os.path.join(root, "constraints.json")
+if os.path.exists(cpath):
+  print("constraints.json: PRESENT")
+else:
+  print("constraints.json: MISSING (recommended to track hard limits)")
+'''

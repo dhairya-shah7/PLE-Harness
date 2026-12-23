@@ -39,6 +39,17 @@ from typing import Any
 
 import openai
 import taskbridge
+from harness.container_scripts import (
+    INSPECT_PDF_SCRIPT,
+    QUERY_SHEET_SCRIPT,
+    UNIT_AUDIT_SCRIPT,
+    wrap_python_cmd,
+)
+from harness.gatekeeper import (
+    build_verifier_messages,
+    run_deterministic_gate,
+    run_profiler,
+)
 
 MODEL = os.environ.get("MODEL_NAME", "")
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
@@ -136,8 +147,9 @@ How to work:
 - Read the whole task, then look at the files you were given before choosing an approach.
 - Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
 - When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
-- Write each deliverable exactly where, under the name and in the format the task asks for. Write it early, then \
-improve it.
+- Write a constraints.json early listing every hard limit, governing code clause, unit system, and required deliverable path.
+- Use search_pdf, query_sheet, and unit_audit before writing/finalizing calculations so you never dump huge files or mix units silently.
+- Write each deliverable exactly where, under the name and in the format the task asks for, citing governing code clauses and safety margins.
 - Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
 container, so they are real files of that format.
 - Before you finish, open every deliverable again and check that it is complete and readable.
@@ -234,6 +246,28 @@ TOOLS = [
         old_text={"type": "string"},
         new_text={"type": "string"},
         replace_all={"type": "boolean"},
+    ),
+    tool(
+        "search_pdf",
+        "Search a PDF for a code clause/keyword (with page numbers) or preview its first pages.",
+        ["path"],
+        path={"type": "string"},
+        query={"type": "string", "description": "Optional search keyword or clause."},
+        max_pages={"type": "integer", "description": "Max pages to preview when query is empty (default 10)."},
+    ),
+    tool(
+        "query_sheet",
+        "Inspect an Excel (.xlsx) or CSV file: sheet names, headers, and top non-empty rows.",
+        ["path"],
+        path={"type": "string"},
+        sheet={"type": "string", "description": "Optional Excel sheet name."},
+        max_rows={"type": "integer", "description": "Max rows to return (default 40)."},
+    ),
+    tool(
+        "unit_audit",
+        "Audit a Python calculation script for mixed SI/Imperial units and unannotated magic constants.",
+        ["path"],
+        path={"type": "string"},
     ),
 ]
 MCP_TOOLS = [
@@ -846,8 +880,10 @@ class Agent:
         },
         {"role": "user", "content": self.session.instruction},
     ]
+    manifest = await run_profiler(self.session)
+    self.messages[1]["content"] += f"\n\n{manifest}"
     # head: the text of an answer cut off at the output limit
-    nudges, head = 0, ""
+    nudges, head, gate_passes = 0, "", 0
     while True:
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
@@ -885,6 +921,28 @@ class Agent:
           })
           continue
         if visible(reply.text) or nudges >= 2:
+          left_now = self.session.time_left()
+          if gate_passes < 2 and (left_now is None or left_now > self.finish_margin + 180):
+            gate_passes += 1
+            det_report = await run_deterministic_gate(self.session)
+            verdict = await self.verify_deliverables(
+                manifest, text or self.session.final_message, det_report
+            )
+            if not verdict.strip().upper().startswith("PASS"):
+              await self.session.log(f"gatekeeper blocked exit (round {gate_passes})")
+              nudges, head = 0, ""
+              self.messages.append({
+                  "role": "user",
+                  "content": (
+                      "Before finalizing, the independent engineering review flagged "
+                      "issues that must be resolved:\n\n"
+                      f"Deterministic Check:\n{det_report}\n\n"
+                      f"Review Findings:\n{verdict}\n\n"
+                      "Fix all flagged issues, re-verify calculations/units, and "
+                      "provide your updated summary."
+                  ),
+              })
+              continue
           return text or self.session.final_message
         nudges += 1  # only consecutive empty turns end the run
         self.messages.append({
@@ -1525,6 +1583,9 @@ class Agent:
           "read_file": self.read_file,
           "write_file": self.write_file,
           "edit_file": self.edit_file,
+          "search_pdf": self.search_pdf,
+          "query_sheet": self.query_sheet,
+          "unit_audit": self.unit_audit,
       }.get(name)
       return (
           clip(await handler(**args))
@@ -1556,6 +1617,50 @@ class Agent:
         if path.startswith("/")
         else posixpath.join(self.session.workdir, path)
     )
+
+  async def search_pdf(self, path: str, query: str = "", max_pages: int = 10) -> str:
+    cmd = wrap_python_cmd(INSPECT_PDF_SCRIPT, self.path(path), query, str(max_pages))
+    return await self.bash(cmd, timeout_sec=60)
+
+  async def query_sheet(self, path: str, sheet: str = "", max_rows: int = 40) -> str:
+    cmd = wrap_python_cmd(QUERY_SHEET_SCRIPT, self.path(path), sheet, str(max_rows))
+    return await self.bash(cmd, timeout_sec=60)
+
+  async def unit_audit(self, path: str) -> str:
+    cmd = wrap_python_cmd(UNIT_AUDIT_SCRIPT, self.path(path))
+    return await self.bash(cmd, timeout_sec=30)
+
+  async def verify_deliverables(self, manifest: str, draft_summary: str, det_report: str) -> str:
+    verifier = Agent(self.session)
+    verifier.tools = [
+        t for t in TOOLS
+        if t["function"]["name"] in ("bash", "read_file", "search_pdf", "query_sheet", "unit_audit")
+    ]
+    verifier.finish_margin = self.finish_margin
+    verifier.messages = build_verifier_messages(
+        self.session.workdir,
+        self.session.instruction,
+        manifest,
+        draft_summary,
+        det_report,
+    )
+    for _ in range(8):
+      left = self.session.time_left()
+      if left is not None and left < self.finish_margin + 60:
+        return "PASS"
+      try:
+        vreply = await verifier.complete(reserve=self.finish_margin + 30)
+      except (CutOff, OutOfTime, openai.APIError):
+        return "PASS"
+      if vreply.text or vreply.calls:
+        verifier.messages.append(vreply.message())
+      if not vreply.calls:
+        return visible(vreply.text) or "PASS"
+      vargs = [parse_arguments(c) for c in vreply.calls.values()]
+      for c, a in zip(vreply.calls.values(), vargs):
+        res = await verifier.run_tool(c["name"], a) if isinstance(a, dict) else a
+        verifier.messages.append({"role": "tool", "tool_call_id": c["id"], "content": res})
+    return "PASS"
 
   async def bash(self, command: str, timeout_sec: int = 120) -> str:
     """Executes `command` with bash in the task container.

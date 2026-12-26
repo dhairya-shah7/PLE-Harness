@@ -353,6 +353,72 @@ xl_err_re = re.compile(r"^#(REF!|DIV/0!|VALUE!|NAME\?|N/A|NUM!)$")
 si_re = re.compile(r"(?:^|[\s_(\[.])(mm|cm|m|km|kg|kN|MPa|GPa|Pa|kW|MW|celsius|kelvin)(?:$|[^a-zA-Z0-9])")
 imp_re = re.compile(r"(?:^|[\s_(\[.])(inch|inches|ft|feet|kip|kips|ksi|psi|psf|lbf|lbm|btu|fahrenheit)(?:$|[^a-zA-Z0-9])", re.I)
 
+corpus_files = {}
+for csub in ("project", "library"):
+  cdir = os.path.join(task_root, csub)
+  if not os.path.isdir(cdir):
+    continue
+  for dp, dns, fns in os.walk(cdir):
+    dns[:] = [d for d in dns if "archive" not in d.lower()]
+    for fn in fns:
+      if "superseded" in fn.lower():
+        continue
+      fp = os.path.join(dp, fn)
+      corpus_files[fn.lower()] = fp
+      corpus_files[os.path.splitext(fn)[0].lower()] = fp
+
+_doc_text_cache = {}
+def get_doc_text(fp):
+  if fp in _doc_text_cache:
+    return _doc_text_cache[fp]
+  txt = ""
+  ext = os.path.splitext(fp)[1].lower()
+  try:
+    if ext == ".pdf":
+      import fitz
+      doc = fitz.open(fp)
+      txt = "\n".join(p.get_text("text") or "" for p in doc)
+    elif ext == ".docx":
+      import xml.etree.ElementTree as ET
+      with zipfile.ZipFile(fp) as z:
+        root_x = ET.fromstring(z.read("word/document.xml"))
+        txt = " ".join(t.text or "" for t in root_x.iter() if t.tag.endswith("}t"))
+    elif ext == ".xlsx":
+      import openpyxl
+      wb = openpyxl.load_workbook(fp, data_only=True, read_only=True)
+      parts = []
+      for sn in wb.sheetnames[:15]:
+        parts.append(sn)
+        for idx, r in enumerate(wb[sn].iter_rows(values_only=True)):
+          if idx > 200:
+            break
+          parts.append(" ".join(str(v) for v in r[:12] if v is not None))
+      txt = "\n".join(parts)
+    elif ext in (".txt", ".md", ".csv", ".xml", ".json"):
+      txt = open(fp, "r", encoding="utf-8", errors="replace").read(1_000_000)
+  except Exception:
+    txt = ""
+  low = txt.lower()
+  _doc_text_cache[fp] = low
+  return low
+
+def match_corpus_doc(doc_str):
+  if not corpus_files:
+    return None
+  s = doc_str.strip().lower()
+  if not s:
+    return None
+  base = os.path.basename(s)
+  if base in corpus_files:
+    return corpus_files[base]
+  stem = os.path.splitext(base)[0]
+  if stem in corpus_files:
+    return corpus_files[stem]
+  for k, fp in corpus_files.items():
+    if len(k) >= 6 and (k in s or s in k):
+      return fp
+  return ""
+
 def scan_xlsx_bytes(label, data):
   errs = []
   register_rows = None
@@ -371,7 +437,7 @@ def scan_xlsx_bytes(label, data):
           headers = [str(v).strip() for v in row if v is not None and str(v).strip()]
         if any(v is not None for v in row):
           non_empty += 1
-          if is_reg and r_idx > 1 and len(reg_violations) < 10:
+          if is_reg and r_idx > 1 and len(reg_violations) < 12:
             cells = [str(v).strip() for v in row if v is not None and str(v).strip()]
             row_txt = " ".join(cells)
             if "superseded" in row_txt.lower():
@@ -380,6 +446,18 @@ def scan_xlsx_bytes(label, data):
               reg_violations.append(f"{label}[{sname}!R{r_idx}]: >3 clauses in clause cell")
             elif len(re.findall(r"-?\d+(?:\.\d+)?", row_txt)) > 8:
               reg_violations.append(f"{label}[{sname}!R{r_idx}]: >8 numbers in row")
+            elif corpus_files and len(cells) >= 2:
+              fp = match_corpus_doc(cells[0])
+              if fp == "":
+                reg_violations.append(f"{label}[{sname}!R{r_idx}]: doc '{cells[0][:40]}' not in active corpus")
+              elif fp:
+                dtxt = get_doc_text(fp)
+                if dtxt:
+                  ctoks = re.findall(r"[A-Za-z0-9]+(?:[.\-][A-Za-z0-9]+)+|\b\d{1,3}(?:\.\d+)+\b", cells[1])
+                  if not ctoks:
+                    ctoks = [t.strip() for t in re.split(r"[,;]", cells[1]) if len(t.strip()) >= 3]
+                  if ctoks and not any(t.lower() in dtxt for t in ctoks):
+                    reg_violations.append(f"{label}[{sname}!R{r_idx}]: clause '{cells[1][:35]}' not found in {os.path.basename(fp)}")
         if r_idx > 500:
           break
         for c_idx, val in enumerate(row[:30], 1):

@@ -79,7 +79,7 @@ DIRECT_MCP_CHARS = 40_000
 MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 12
 FINISH_MARGIN_SEC = 180
-RETRY_WAITS = (5, 15, 30, 60, 120)
+RETRY_WAITS = (15, 30, 60, 60, 60, 60)
 # How endpoints word an error saying the conversation no longer fits (xAI's:
 # "maximum prompt length is N but the request contains M tokens"). OpenAI's
 # error for too many tools ("'tools': array too long") does not match.
@@ -1187,7 +1187,7 @@ class Agent:
       except openai.APIStatusError as exc:
         if exc.status_code == 400 and await self.remedy(str(exc)):
           continue
-        if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
+        if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500 or (exc.status_code == 403 and ("429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc)))):
           raise
         failure = exc
       except StreamBadRequest as exc:

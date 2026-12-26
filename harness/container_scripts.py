@@ -21,6 +21,13 @@ import csv, os, re, sys, zipfile
 import xml.etree.ElementTree as ET
 
 root = sys.argv[1] if len(sys.argv) > 1 else "."
+task_root = root
+if not os.path.exists(os.path.join(root, "task.md")) and not os.path.isdir(os.path.join(root, "templates")):
+  for d in sorted(os.listdir(root)):
+    dp = os.path.join(root, d)
+    if os.path.isdir(dp) and (os.path.exists(os.path.join(dp, "task.md")) or os.path.isdir(os.path.join(dp, "templates"))):
+      task_root = dp
+      break
 rev_re = re.compile(r"(?:rev(?:ision)?[\s._-]*([A-Z0-9]+)|_r(\d+))", re.I)
 sup_re = re.compile(r"superseded|(?:^|[\\/])(?:\d+_)?archive(?:[\\/]|$)", re.I)
 
@@ -332,6 +339,13 @@ DETERMINISTIC_GATE_SCRIPT = r'''
 import io, json, os, re, sys, zipfile
 
 root = sys.argv[1] if len(sys.argv) > 1 else "."
+task_root = root
+if not os.path.exists(os.path.join(root, "task.md")) and not os.path.isdir(os.path.join(root, "templates")):
+  for d in sorted(os.listdir(root)):
+    dp = os.path.join(root, d)
+    if os.path.isdir(dp) and (os.path.exists(os.path.join(dp, "task.md")) or os.path.isdir(os.path.join(dp, "templates"))):
+      task_root = dp
+      break
 start_marker = "/tmp/.ple_start"
 start_mtime = os.path.getmtime(start_marker) if os.path.exists(start_marker) else 0.0
 bad_tokens = re.compile(r"\b(TODO|TBD|FIXME|PLACEHOLDER)\b|nan\b|inf\b", re.I)
@@ -506,7 +520,14 @@ for dirpath, dirnames, filenames in os.walk(root):
         pass
 
 template_mismatches = []
-tdir = os.path.join(root, "templates")
+wrong_output_dir = []
+if task_root != root:
+  root_out = os.path.join(root, "output")
+  task_out = os.path.join(task_root, "output")
+  if os.path.isdir(root_out) and os.listdir(root_out):
+    if not os.path.isdir(task_out) or not os.listdir(task_out):
+      wrong_output_dir.append(f"Files written to {root_out} instead of {task_out} (move them to {task_out})")
+tdir = os.path.join(task_root, "templates")
 if os.path.isdir(tdir):
   for fn in sorted(os.listdir(tdir)):
     tp = os.path.join(tdir, fn)
@@ -547,6 +568,8 @@ if zip_issues:
   print(f"ZIP_ISSUES: {zip_issues}")
 if xlsx_errors:
   print(f"XLSX_ERRORS: {xlsx_errors[:10]}")
+if wrong_output_dir:
+  print(f"WRONG_OUTPUT_DIRECTORY: {wrong_output_dir}")
 if template_mismatches:
   print(f"TEMPLATE_SCHEMA_MISMATCH: {template_mismatches[:12]}")
 if sparse_registers:

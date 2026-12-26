@@ -154,7 +154,7 @@ How to work:
 - Write constraints.json early with each item's id, limit, source_file, revision, status (verified|assumed|derived|stale), and depends_on. If an upstream input changes, mark dependents stale and recompute.
 - Calibration Gate: if the criteria includes a published verification/worked example, reproduce it in Python to <1% error before running your solver on the target building/system.
 - Use search_pdf, query_sheet, inspect_geometry, and unit_audit so you never dump huge files or mix units silently. Never invent catalog, section, or equipment codes—copy exact designation strings from the project's vendor catalogs and run deterministic Python cost-minimization sweeps subject to all safety constraints (verify finite, non-zero costs).
-- Write a complete first version of all required deliverables early, matching any templates/ sheet names, column headers, and DXF layers exactly. Run a Python self-consistency/equilibrium check across all outputs before finalizing.
+- Write a complete first version of all required deliverables early to the exact output path specified in task.md (check if the task lives in a subdirectory under {workdir} and never write to the wrong parent directory), matching any templates/ sheet names, column headers, and DXF layers exactly. Run a Python self-consistency/equilibrium check across all outputs before finalizing.
 - When a constraint register is required, populate it exhaustively (40-100+ verified rows across every governing document, clause, limit, and bound item; max 3 clauses and 8 numbers per row; never cite superseded or other-building documents).
 - Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
 container, so they are real files of that format.
@@ -903,6 +903,7 @@ class Agent:
         "EMPTY_FILES:",
         "ZIP_ISSUES:",
         "XLSX_ERRORS:",
+        "WRONG_OUTPUT_DIRECTORY:",
         "TEMPLATE_SCHEMA_MISMATCH:",
         "SPARSE_CONSTRAINT_REGISTERS:",
         "REGISTER_RULE_VIOLATIONS:",

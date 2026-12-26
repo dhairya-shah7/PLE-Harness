@@ -1,4 +1,4 @@
-"""Stage 0 profiler and Stages 3-4 adversarial gatekeeper for PLE tasks."""
+"""Stage 0 profiler, state anchor, and Stages 3-4 adversarial gatekeeper."""
 
 from __future__ import annotations
 
@@ -9,6 +9,28 @@ from harness.container_scripts import (
     PROFILE_SCRIPT,
     wrap_python_cmd,
 )
+
+STATE_ANCHOR_SCRIPT = r'''
+import os, subprocess
+print("## Pinned Task State Anchor")
+cpath = "constraints.json"
+if os.path.exists(cpath):
+  try:
+    txt = open(cpath, "r", encoding="utf-8", errors="replace").read()
+    print(f"### constraints.json ({len(txt)} B)\n{txt[:3000]}")
+  except Exception:
+    pass
+if os.path.exists("/tmp/.ple_start"):
+  try:
+    out = subprocess.check_output(
+        ["find", ".", "-maxdepth", "3", "-type", "f", "-newer", "/tmp/.ple_start"],
+        text=True, stderr=subprocess.DEVNULL
+    ).strip()
+    if out:
+      print(f"### Files Created/Modified So Far\n{out[:2000]}")
+  except Exception:
+    pass
+'''
 
 
 async def run_profiler(session: Any) -> str:
@@ -22,8 +44,18 @@ async def run_profiler(session: Any) -> str:
     return f"(workspace profiler skipped: {exc})"
 
 
+async def get_state_anchor(session: Any) -> str:
+  """Reads pinned constraints.json and modified files to prevent Compaction Cliff."""
+  try:
+    cmd = wrap_python_cmd(STATE_ANCHOR_SCRIPT)
+    res = await session.exec(cmd, 15)
+    return (res.get("output") or "").strip()
+  except Exception:
+    return ""
+
+
 async def run_deterministic_gate(session: Any) -> str:
-  """Runs deterministic deliverable, zip, ledger, and placeholder checks."""
+  """Runs deterministic deliverable, zip, xlsx, register, and placeholder checks."""
   try:
     cmd = wrap_python_cmd(DETERMINISTIC_GATE_SCRIPT, session.workdir)
     res = await session.exec(cmd, 30)
@@ -36,9 +68,9 @@ VERIFIER_SYSTEM = """You are an independent, strict Licensed Professional Engine
 
 Check the deliverables in {workdir} using bash, read_file, inspect_geometry, search_pdf, query_sheet, and unit_audit:
 1. HARD-GATE SAFETY & CODE COMPLIANCE: Verify every numerical limit, safety factor, deflection/thermal/pressure/voltage threshold, and governing code clause. Never allow superseded/archive files.
-2. NEAR-LIMIT SENSITIVITY & CALIBRATION: For any design parameter within 15% of a hard limit (or marked `assumed` in constraints.json), require a quick Python sensitivity check and explicit safety margin. If the criteria published a worked/verification example, confirm the solver was calibrated against it.
+2. CLAIM-TO-EVIDENCE GROUNDING & CALIBRATION: Every cited number, clause, and file path in the final summary/memo must match an actual file or Python output on disk. For any result within 15% of a hard limit (or marked `assumed` in constraints.json), require a sensitivity check and margin. Confirm any published worked example was reproduced to <1% error.
 3. UNIT & DIMENSIONAL CONSISTENCY: Verify SI vs. Imperial units are never mixed silently and all equations/tables match units.
-4. CROSS-ARTIFACT & ZIP COMPLETENESS: Verify key numbers, geometry (as-built IFC/scan precedence), and BOM/cost schedules match across Python scripts, spreadsheets, .zip packages, and the final memo, with no stale constraints, 0-byte files, or NaNs.
+4. CROSS-ARTIFACT, REGISTER & ZIP COMPLETENESS: Verify key numbers, geometry (as-built IFC/scan precedence), and BOM/cost schedules match across scripts, spreadsheets, .zip packages, and memos. If SPARSE_CONSTRAINT_REGISTERS is flagged, require exhausting all applicable governing constraints.
 
 Reply with EXACTLY one of:
 - `PASS` (only if all 4 checks pass with zero critical issues), OR
@@ -63,9 +95,9 @@ def build_verifier_messages(
               f"## Deterministic Pre-Check\n{det_report}\n\n"
               f"## Worker Draft Summary\n{draft_summary[:6000]}\n\n"
               "Inspect the actual generated files (including inside any .zip "
-              "deliverables) and verify all hard constraints, near-limit "
-              "margins, calibration, units, cross-file consistency, and "
-              "deliverable paths. Reply `PASS` or list the exact issues."
+              "deliverables) and verify all hard constraints, claim-to-file "
+              "grounding, near-limit margins, calibration, units, register "
+              "completeness, and deliverable paths. Reply `PASS` or list exact issues."
           ),
       },
   ]

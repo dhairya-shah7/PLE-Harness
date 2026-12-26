@@ -49,6 +49,7 @@ from harness.container_scripts import (
 )
 from harness.gatekeeper import (
     build_verifier_messages,
+    get_state_anchor,
     run_deterministic_gate,
     run_profiler,
 )
@@ -258,6 +259,7 @@ TOOLS = [
         path={"type": "string"},
         query={"type": "string", "description": "Optional search keyword or clause."},
         max_pages={"type": "integer", "description": "Max pages to preview when query is empty (default 10)."},
+        page_start={"type": "integer", "description": "1-indexed start page when previewing without query (default 1)."},
     ),
     tool(
         "query_sheet",
@@ -896,6 +898,7 @@ class Agent:
     # head: the text of an answer cut off at the output limit
     total_budget = left
     nudges, head, gate_passes, step_count, early_nudged = 0, "", 0, 0, False
+    recent_sigs: list[str] = []
     while True:
       step_count += 1
       left = self.session.time_left()
@@ -977,7 +980,12 @@ class Agent:
         })
         continue
       nudges, head = 0, ""
+      thrash_hit = False
       for call, args in zip(reply.calls.values(), arguments):
+        sig = f"{call['name']}:{json.dumps(args, sort_keys=True) if isinstance(args, dict) else str(args)}"
+        recent_sigs = (recent_sigs + [sig])[-6:]
+        if recent_sigs.count(sig) >= 3:
+          thrash_hit = True
         result = (
             await self.run_tool(call["name"], args)
             if isinstance(args, dict)
@@ -994,6 +1002,16 @@ class Agent:
       left = self.session.time_left()
       if left is not None:
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+      if thrash_hit:
+        recent_sigs.clear()
+        self.messages.append({
+            "role": "user",
+            "content": (
+                "CIRCUIT BREAKER: You repeated the exact same tool call 3 times. "
+                "Stop retrying identically—diagnose the root cause, read the "
+                "error/file, or switch to a different approach."
+            ),
+        })
       if not early_nudged and (
           step_count >= 45
           or (total_budget and left is not None and left <= total_budget * 0.6)
@@ -1658,8 +1676,8 @@ class Agent:
         else posixpath.join(self.session.workdir, path)
     )
 
-  async def search_pdf(self, path: str, query: str = "", max_pages: int = 10) -> str:
-    cmd = wrap_python_cmd(INSPECT_PDF_SCRIPT, self.path(path), query, str(max_pages))
+  async def search_pdf(self, path: str, query: str = "", max_pages: int = 10, page_start: int = 1) -> str:
+    cmd = wrap_python_cmd(INSPECT_PDF_SCRIPT, self.path(path), query, str(max_pages), str(page_start))
     return await self.bash(cmd, timeout_sec=60)
 
   async def query_sheet(self, path: str, sheet: str = "", max_rows: int = 40) -> str:
@@ -1883,6 +1901,8 @@ class Agent:
       return bool(cuts)
     if notes.finish == "length":
       text += "\n[the notes were cut off at the output limit]"
+    anchor = await get_state_anchor(self.session)
+    anchor_block = f"\n\n{anchor}" if anchor else ""
     self.messages = (
         self.messages[:2]
         + [{
@@ -1891,6 +1911,7 @@ class Agent:
                 "Your notes on the work so far (earlier "
                 "turns were removed to save context):\n"
                 + text
+                + anchor_block
             ),
         }]
         + self.messages[cut:]

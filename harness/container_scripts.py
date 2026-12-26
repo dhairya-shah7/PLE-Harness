@@ -109,11 +109,12 @@ if len(files) > 120:
 
 
 INSPECT_PDF_SCRIPT = r'''
-import re, sys
+import re, subprocess, sys
 
 path = sys.argv[1]
 query = sys.argv[2] if len(sys.argv) > 2 else ""
 max_pages = int(sys.argv[3]) if len(sys.argv) > 3 else 10
+page_start = int(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4] else 1
 
 pages_text = []
 try:
@@ -121,17 +122,29 @@ try:
   doc = fitz.open(path)
   total = len(doc)
   for i, page in enumerate(doc, 1):
-    pages_text.append((i, page.get_text("text")))
+    if not query and (i < page_start or i >= page_start + max_pages):
+      continue
+    pages_text.append((i, page.get_text("text", sort=True)))
 except Exception:
   try:
     from pypdf import PdfReader
     reader = PdfReader(path)
     total = len(reader.pages)
     for i, page in enumerate(reader.pages, 1):
+      if not query and (i < page_start or i >= page_start + max_pages):
+        continue
       pages_text.append((i, page.extract_text() or ""))
   except Exception as e:
-    print(f"PDF extraction unavailable ({e}); try pdftotext via bash.")
-    sys.exit(0)
+    try:
+      out = subprocess.check_output(
+          ["pdftotext", "-layout", "-f", str(page_start), "-l", str(page_start + max_pages - 1), path, "-"],
+          text=True, stderr=subprocess.DEVNULL
+      )
+      print(f"PDF (pdftotext -layout) {path} pp.{page_start}-{page_start + max_pages - 1}:\n{out[:12000]}")
+      sys.exit(0)
+    except Exception:
+      print(f"PDF extraction unavailable ({e}).")
+      sys.exit(0)
 
 print(f"PDF: {path} | Total pages: {total}")
 if query:
@@ -142,15 +155,14 @@ if query:
       if pat.search(line):
         print(f"[p.{pno}] {line.strip()[:220]}")
         hits += 1
-        if hits >= 40:
-          print("... (truncated at 40 hits)")
+        if hits >= 45:
+          print("... (truncated at 45 hits)")
           sys.exit(0)
   if hits == 0:
     print(f"No matches for {query!r}.")
 else:
-  for pno, txt in pages_text[:max_pages]:
-    snippet = " ".join(txt.split())[:300]
-    print(f"[p.{pno}] {snippet}")
+  for pno, txt in pages_text:
+    print(f"--- Page {pno} ---\n{txt.strip()[:2500]}")
 '''
 
 
@@ -201,11 +213,20 @@ if ext == ".ifc":
     import ifcopenshell
     model = ifcopenshell.open(path)
     print(f"IFC Schema: {model.schema}")
-    storeys = [s.Name for s in model.by_type("IfcBuildingStorey")]
-    print(f"Storeys: {storeys}")
+    units = []
+    for u in model.by_type("IfcSIUnit") + model.by_type("IfcConversionBasedUnit"):
+      units.append(f"{getattr(u, 'UnitType', '')}={getattr(u, 'Prefix', '') or ''}{getattr(u, 'Name', '')}")
+    if units:
+      print(f"Units: {units[:10]}")
+    storeys = [(s.Name, getattr(s, "Elevation", None)) for s in model.by_type("IfcBuildingStorey")]
+    print(f"Storeys (Name, Elevation): {storeys}")
     counts = collections.Counter(e.is_a() for e in model)
-    top = ", ".join(f"{k}:{v}" for k, v in counts.most_common(12))
-    print(f"Top Entity Counts: {top}")
+    print(f"Top Entity Counts: {', '.join(f'{k}:{v}' for k, v in counts.most_common(12))}")
+    for cls in ("IfcWall", "IfcSlab", "IfcPipeSegment", "IfcDuctSegment", "IfcCableCarrierSegment"):
+      elems = model.by_type(cls)
+      if elems:
+        names = [getattr(e, "Name", None) or getattr(e, "Tag", None) or e.is_a() for e in elems[:8]]
+        print(f"{cls} ({len(elems)}): sample={names}")
     pts = []
     for p in model.by_type("IfcCartesianPoint"):
       c = getattr(p, "Coordinates", None)
@@ -224,8 +245,19 @@ elif ext == ".dxf":
     msp = doc.modelspace()
     layers = [layer.dxf.name for layer in doc.layers]
     counts = collections.Counter(e.dxftype() for e in msp)
-    print(f"DXF Version: {doc.dxfversion} | Layers ({len(layers)}): {layers[:20]}")
+    print(f"DXF Version: {doc.dxfversion} | Layers ({len(layers)}): {layers[:25]}")
     print(f"Modelspace Entities: {dict(counts.most_common(12))}")
+    texts = []
+    for e in msp:
+      if e.dxftype() in ("TEXT", "MTEXT"):
+        t = e.dxf.text if e.dxftype() == "TEXT" else e.text
+        t = " ".join(str(t).split())[:80]
+        if t:
+          texts.append(f"[{e.dxf.layer}] {t}")
+        if len(texts) >= 20:
+          break
+    if texts:
+      print(f"Sample Annotations: {texts}")
     ext_box = bbox.extents(msp)
     if ext_box.has_data:
       print(f"Extents: min={tuple(round(v, 3) for v in ext_box.extmin)}, max={tuple(round(v, 3) for v in ext_box.extmax)}")
@@ -237,7 +269,13 @@ elif ext == ".ply":
     mesh = trimesh.load(path, process=False)
     print(f"PLY Bounds: {mesh.bounds.tolist() if hasattr(mesh, 'bounds') else 'N/A'}")
     if hasattr(mesh, "vertices"):
-      print(f"Vertices: {len(mesh.vertices)}")
+      vs = mesh.vertices
+      print(f"Vertices: {len(vs)}")
+      zs = sorted(float(z) for z in vs[:, 2])
+      n = len(zs)
+      if n > 0:
+        pcts = [zs[0], zs[int(0.1*(n-1))], zs[int(0.5*(n-1))], zs[int(0.9*(n-1))], zs[-1]]
+        print(f"Z Percentiles (min, p10, p50, p90, max): {[round(v, 3) for v in pcts]}")
   except Exception as e:
     print(f"PLY inspection error: {e}")
 else:
@@ -291,7 +329,7 @@ else:
 
 
 DETERMINISTIC_GATE_SCRIPT = r'''
-import ast, io, json, os, re, sys, zipfile
+import io, json, os, re, sys, zipfile
 
 root = sys.argv[1] if len(sys.argv) > 1 else "."
 start_marker = "/tmp/.ple_start"
@@ -303,22 +341,28 @@ imp_re = re.compile(r"(?:^|[\s_(\[.])(inch|inches|ft|feet|kip|kips|ksi|psi|psf|l
 
 def scan_xlsx_bytes(label, data):
   errs = []
+  register_rows = None
   try:
     import openpyxl
     wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True)
     for sname in wb.sheetnames:
       ws = wb[sname]
+      non_empty = 0
       for r_idx, row in enumerate(ws.iter_rows(values_only=True), 1):
+        if any(v is not None for v in row):
+          non_empty += 1
         if r_idx > 500:
           break
         for c_idx, val in enumerate(row[:30], 1):
           if isinstance(val, str) and xl_err_re.match(val.strip()):
             errs.append(f"{label}[{sname}!R{r_idx}C{c_idx}]={val.strip()}")
             if len(errs) >= 10:
-              return errs
+              return errs, register_rows
+      if "register" in label.lower() or "register" in sname.lower():
+        register_rows = max(0, non_empty - 1)
   except Exception:
     pass
-  return errs
+  return errs, register_rows
 
 deliverables = []
 empty_files = []
@@ -327,6 +371,7 @@ zip_issues = []
 zip_contents = []
 xlsx_errors = []
 unit_warnings = []
+sparse_registers = []
 
 for dirpath, dirnames, filenames in os.walk(root):
   dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
@@ -358,12 +403,18 @@ for dirpath, dirnames, filenames in os.walk(root):
               zip_issues.append(f"{rel}: 0-byte entries {zeros[:10]}")
             for i in infos:
               if i.filename.lower().endswith(".xlsx") and 0 < i.file_size < 10_000_000:
-                xlsx_errors.extend(scan_xlsx_bytes(f"{rel}:{i.filename}", z.read(i.filename)))
+                xerrs, rrows = scan_xlsx_bytes(f"{rel}:{i.filename}", z.read(i.filename))
+                xlsx_errors.extend(xerrs)
+                if rrows is not None and rrows < 15:
+                  sparse_registers.append(f"{rel}:{i.filename} ({rrows} data rows)")
       except Exception as e:
         zip_issues.append(f"{rel}: corrupt zip ({e})")
     elif ext == ".xlsx" and 0 < sz < 10_000_000 and st.st_mtime >= start_mtime:
       try:
-        xlsx_errors.extend(scan_xlsx_bytes(rel, open(p, "rb").read()))
+        xerrs, rrows = scan_xlsx_bytes(rel, open(p, "rb").read())
+        xlsx_errors.extend(xerrs)
+        if rrows is not None and rrows < 15:
+          sparse_registers.append(f"{rel} ({rrows} data rows)")
       except Exception:
         pass
     elif ext in (".md", ".txt", ".json", ".csv", ".py", ".yaml", ".yml") and sz < 512_000 and st.st_mtime >= start_mtime:
@@ -388,6 +439,8 @@ if zip_issues:
   print(f"ZIP_ISSUES: {zip_issues}")
 if xlsx_errors:
   print(f"XLSX_ERRORS: {xlsx_errors[:10]}")
+if sparse_registers:
+  print(f"SPARSE_CONSTRAINT_REGISTERS: {sparse_registers}")
 if flagged:
   print(f"PLACEHOLDER_OR_NAN_HITS: {flagged[:10]}")
 if unit_warnings:

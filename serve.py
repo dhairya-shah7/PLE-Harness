@@ -153,7 +153,7 @@ How to work:
 - Ignore any file marked [SUPERSEDED - DO NOT USE]. When 2026 as-built scans/IFC models exist, they override older drawings—use inspect_geometry on .ifc/.dxf/.ply files.
 - Write constraints.json early with each item's id, limit, source_file, revision, status (verified|assumed|derived|stale), and depends_on. If an upstream input changes, mark dependents stale and recompute.
 - Calibration Gate: if the criteria includes a published verification/worked example, reproduce it in Python to <1% error before running your solver on the target building/system.
-- Use search_pdf, query_sheet, inspect_geometry, and unit_audit so you never dump huge files or mix units silently. Run deterministic Python cost-minimization sweeps over vendor catalogs subject to all safety constraints.
+- Use search_pdf, query_sheet, inspect_geometry, and unit_audit so you never dump huge files or mix units silently. Never invent catalog, section, or equipment codes—copy exact designation strings from the project's vendor catalogs and run deterministic Python cost-minimization sweeps subject to all safety constraints (verify finite, non-zero costs).
 - Write a complete first version of all required deliverables early, matching any templates/ sheet names, column headers, and DXF layers exactly. Run a Python self-consistency/equilibrium check across all outputs before finalizing.
 - When a constraint register is required, populate it exhaustively (40-100+ verified rows across every governing document, clause, limit, and bound item; max 3 clauses and 8 numbers per row; never cite superseded or other-building documents).
 - Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
@@ -898,7 +898,18 @@ class Agent:
     self.messages[1]["content"] += f"\n\n{manifest}"
     # head: the text of an answer cut off at the output limit
     total_budget = left
-    nudges, head, gate_passes, step_count, early_nudged = 0, "", 0, 0, False
+    nudges, head, gate_passes, step_count, early_nudged, mid_gate_checked = 0, "", 0, 0, False, False
+    det_fail_tags = (
+        "EMPTY_FILES:",
+        "ZIP_ISSUES:",
+        "XLSX_ERRORS:",
+        "TEMPLATE_SCHEMA_MISMATCH:",
+        "SPARSE_CONSTRAINT_REGISTERS:",
+        "REGISTER_RULE_VIOLATIONS:",
+        "PDF_CONTENT_ISSUES:",
+        "STALE_OR_FAILED_CONSTRAINTS:",
+        "PLACEHOLDER_OR_NAN_HITS:",
+    )
     recent_sigs: list[str] = []
     while True:
       step_count += 1
@@ -945,20 +956,7 @@ class Agent:
             verdict = await self.verify_deliverables(
                 manifest, text or self.session.final_message, det_report
             )
-            det_fail = any(
-                k in det_report
-                for k in (
-                    "EMPTY_FILES:",
-                    "ZIP_ISSUES:",
-                    "XLSX_ERRORS:",
-                    "TEMPLATE_SCHEMA_MISMATCH:",
-                    "SPARSE_CONSTRAINT_REGISTERS:",
-                    "REGISTER_RULE_VIOLATIONS:",
-                    "PDF_CONTENT_ISSUES:",
-                    "STALE_OR_FAILED_CONSTRAINTS:",
-                    "PLACEHOLDER_OR_NAN_HITS:",
-                )
-            )
+            det_fail = any(k in det_report for k in det_fail_tags)
             if det_fail or not verdict.strip().upper().startswith("PASS"):
               await self.session.log(f"gatekeeper blocked exit (round {gate_passes})")
               nudges, head = 0, ""
@@ -1031,6 +1029,22 @@ class Agent:
                   "is still empty. Write a complete, valid first version of all "
                   "required deliverables now so you never risk scoring 0 on "
                   "timeout, then refine and optimize in place."
+              ),
+          })
+      if not mid_gate_checked and (
+          step_count >= 75
+          or (total_budget and left is not None and left <= total_budget * 0.35)
+      ):
+        mid_gate_checked = True
+        det_report = await run_deterministic_gate(self.session)
+        if any(k in det_report for k in det_fail_tags):
+          await self.session.log("mid-run deterministic gate flagged issues")
+          self.messages.append({
+              "role": "user",
+              "content": (
+                  "MID-RUN QUALITY GATE (fix these before time runs out):\n\n"
+                  f"{det_report}\n\n"
+                  "Resolve every flagged schema/register/PDF/zip/cost issue now."
               ),
           })
       if self.prompt_tokens > self.compact_at():

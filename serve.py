@@ -37,6 +37,7 @@ import sys
 import types
 from typing import Any
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import openai
 import taskbridge
 from harness.container_scripts import (
@@ -889,6 +890,7 @@ class Agent:
         },
         {"role": "user", "content": self.session.instruction},
     ]
+    await self.session.exec("touch /tmp/.ple_start", 10)
     manifest = await run_profiler(self.session)
     self.messages[1]["content"] += f"\n\n{manifest}"
     # head: the text of an answer cut off at the output limit
@@ -939,7 +941,17 @@ class Agent:
             verdict = await self.verify_deliverables(
                 manifest, text or self.session.final_message, det_report
             )
-            if not verdict.strip().upper().startswith("PASS"):
+            det_fail = any(
+                k in det_report
+                for k in (
+                    "EMPTY_FILES:",
+                    "ZIP_ISSUES:",
+                    "XLSX_ERRORS:",
+                    "STALE_OR_FAILED_CONSTRAINTS:",
+                    "PLACEHOLDER_OR_NAN_HITS:",
+                )
+            )
+            if det_fail or not verdict.strip().upper().startswith("PASS"):
               await self.session.log(f"gatekeeper blocked exit (round {gate_passes})")
               nudges, head = 0, ""
               self.messages.append({
@@ -987,7 +999,7 @@ class Agent:
           or (total_budget and left is not None and left <= total_budget * 0.6)
       ):
         early_nudged = True
-        chk = await self.session.exec("ls -A output 2>/dev/null || true", 15)
+        chk = await self.session.exec("find . -maxdepth 3 -type f -newer /tmp/.ple_start 2>/dev/null | head -n 5", 15)
         if not (chk.get("output") or "").strip():
           self.messages.append({
               "role": "user",

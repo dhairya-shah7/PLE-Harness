@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import base64
+import shlex
 
 
 def wrap_python_cmd(script: str, *args: str) -> str:
   """Encodes a Python script in base64 for safe execution via bash."""
   b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
-  quoted_args = " ".join(f'"{a}"' for a in args)
+  quoted_args = " ".join(shlex.quote(str(a)) for a in args)
   return (
       f"python3 -c \"import base64,sys; exec(base64.b64decode('{b64}').decode())\" "
       f"{quoted_args}"
@@ -290,16 +291,42 @@ else:
 
 
 DETERMINISTIC_GATE_SCRIPT = r'''
-import json, os, re, sys, zipfile
+import ast, io, json, os, re, sys, zipfile
 
 root = sys.argv[1] if len(sys.argv) > 1 else "."
+start_marker = "/tmp/.ple_start"
+start_mtime = os.path.getmtime(start_marker) if os.path.exists(start_marker) else 0.0
 bad_tokens = re.compile(r"\b(TODO|TBD|FIXME|PLACEHOLDER)\b|nan\b|inf\b", re.I)
+xl_err_re = re.compile(r"^#(REF!|DIV/0!|VALUE!|NAME\?|N/A|NUM!)$")
+si_re = re.compile(r"(?:^|[\s_(\[.])(mm|cm|m|km|kg|kN|MPa|GPa|Pa|kW|MW|celsius|kelvin)(?:$|[^a-zA-Z0-9])")
+imp_re = re.compile(r"(?:^|[\s_(\[.])(inch|inches|ft|feet|kip|kips|ksi|psi|psf|lbf|lbm|btu|fahrenheit)(?:$|[^a-zA-Z0-9])", re.I)
+
+def scan_xlsx_bytes(label, data):
+  errs = []
+  try:
+    import openpyxl
+    wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True)
+    for sname in wb.sheetnames:
+      ws = wb[sname]
+      for r_idx, row in enumerate(ws.iter_rows(values_only=True), 1):
+        if r_idx > 500:
+          break
+        for c_idx, val in enumerate(row[:30], 1):
+          if isinstance(val, str) and xl_err_re.match(val.strip()):
+            errs.append(f"{label}[{sname}!R{r_idx}C{c_idx}]={val.strip()}")
+            if len(errs) >= 10:
+              return errs
+  except Exception:
+    pass
+  return errs
 
 deliverables = []
 empty_files = []
 flagged = []
 zip_issues = []
 zip_contents = []
+xlsx_errors = []
+unit_warnings = []
 
 for dirpath, dirnames, filenames in os.walk(root):
   dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
@@ -309,7 +336,8 @@ for dirpath, dirnames, filenames in os.walk(root):
     p = os.path.join(dirpath, fn)
     rel = os.path.relpath(p, root)
     try:
-      sz = os.path.getsize(p)
+      st = os.stat(p)
+      sz = st.st_size
     except OSError:
       continue
     if sz == 0:
@@ -328,14 +356,25 @@ for dirpath, dirnames, filenames in os.walk(root):
             zip_contents.append((rel, names[:15]))
             if zeros:
               zip_issues.append(f"{rel}: 0-byte entries {zeros[:10]}")
+            for i in infos:
+              if i.filename.lower().endswith(".xlsx") and 0 < i.file_size < 10_000_000:
+                xlsx_errors.extend(scan_xlsx_bytes(f"{rel}:{i.filename}", z.read(i.filename)))
       except Exception as e:
         zip_issues.append(f"{rel}: corrupt zip ({e})")
-    elif ext in (".md", ".txt", ".json", ".csv", ".py", ".yaml", ".yml") and sz < 512_000:
+    elif ext == ".xlsx" and 0 < sz < 10_000_000 and st.st_mtime >= start_mtime:
+      try:
+        xlsx_errors.extend(scan_xlsx_bytes(rel, open(p, "rb").read()))
+      except Exception:
+        pass
+    elif ext in (".md", ".txt", ".json", ".csv", ".py", ".yaml", ".yml") and sz < 512_000 and st.st_mtime >= start_mtime:
       try:
         txt = open(p, "r", encoding="utf-8", errors="replace").read()
         m = bad_tokens.search(txt)
         if m and rel != "constraints.json":
           flagged.append((rel, m.group(0)))
+        if ext == ".py":
+          if si_re.findall(txt) and imp_re.findall(txt):
+            unit_warnings.append(f"{rel}: mixed SI & Imperial tokens")
       except Exception:
         pass
 
@@ -347,8 +386,12 @@ if zip_contents:
     print(f"ZIP_CONTENTS [{zrel}]: {names}")
 if zip_issues:
   print(f"ZIP_ISSUES: {zip_issues}")
+if xlsx_errors:
+  print(f"XLSX_ERRORS: {xlsx_errors[:10]}")
 if flagged:
   print(f"PLACEHOLDER_OR_NAN_HITS: {flagged[:10]}")
+if unit_warnings:
+  print(f"UNIT_AUDIT_WARNINGS: {unit_warnings[:10]}")
 
 cpath = os.path.join(root, "constraints.json")
 if os.path.exists(cpath):

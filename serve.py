@@ -40,6 +40,7 @@ from typing import Any
 import openai
 import taskbridge
 from harness.container_scripts import (
+    INSPECT_GEOMETRY_SCRIPT,
     INSPECT_PDF_SCRIPT,
     QUERY_SHEET_SCRIPT,
     UNIT_AUDIT_SCRIPT,
@@ -147,9 +148,11 @@ How to work:
 - Read the whole task, then look at the files you were given before choosing an approach.
 - Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
 - When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
-- Write a constraints.json early listing every hard limit, governing code clause, unit system, and required deliverable path.
-- Use search_pdf, query_sheet, and unit_audit before writing/finalizing calculations so you never dump huge files or mix units silently.
-- Write each deliverable exactly where, under the name and in the format the task asks for, citing governing code clauses and safety margins.
+- Ignore any file marked [SUPERSEDED - DO NOT USE]. When 2026 as-built scans/IFC models exist, they override older drawings—use inspect_geometry on .ifc/.dxf/.ply files.
+- Write constraints.json early with each item's id, limit, source_file, revision, status (verified|assumed|derived|stale), and depends_on. If an upstream input changes, mark dependents stale and recompute.
+- Calibration Gate: if the criteria includes a published verification/worked example, reproduce it in Python to <1% error before running your solver on the target building/system.
+- Use search_pdf, query_sheet, inspect_geometry, and unit_audit so you never dump huge files or mix units silently. Run deterministic Python cost-minimization sweeps over vendor catalogs subject to all safety constraints.
+- Write a complete first version of all required deliverables early, then refine in place, citing governing code clauses and safety margins.
 - Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
 container, so they are real files of that format.
 - Before you finish, open every deliverable again and check that it is complete and readable.
@@ -262,6 +265,12 @@ TOOLS = [
         path={"type": "string"},
         sheet={"type": "string", "description": "Optional Excel sheet name."},
         max_rows={"type": "integer", "description": "Max rows to return (default 40)."},
+    ),
+    tool(
+        "inspect_geometry",
+        "Inspect a 3D/2D geometry file (.ifc, .dxf, or .ply): storeys, layers, entity counts, and bounding-box extents.",
+        ["path"],
+        path={"type": "string"},
     ),
     tool(
         "unit_audit",
@@ -883,8 +892,10 @@ class Agent:
     manifest = await run_profiler(self.session)
     self.messages[1]["content"] += f"\n\n{manifest}"
     # head: the text of an answer cut off at the output limit
-    nudges, head, gate_passes = 0, "", 0
+    total_budget = left
+    nudges, head, gate_passes, step_count, early_nudged = 0, "", 0, 0, False
     while True:
+      step_count += 1
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
         return await self.finish("Time is almost up.")
@@ -971,6 +982,22 @@ class Agent:
       left = self.session.time_left()
       if left is not None:
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+      if not early_nudged and (
+          step_count >= 45
+          or (total_budget and left is not None and left <= total_budget * 0.6)
+      ):
+        early_nudged = True
+        chk = await self.session.exec("ls -A output 2>/dev/null || true", 15)
+        if not (chk.get("output") or "").strip():
+          self.messages.append({
+              "role": "user",
+              "content": (
+                  "CHECKPOINT: Over 40% of the budget has elapsed and `output/` "
+                  "is still empty. Write a complete, valid first version of all "
+                  "required deliverables now so you never risk scoring 0 on "
+                  "timeout, then refine and optimize in place."
+              ),
+          })
       if self.prompt_tokens > self.compact_at():
         await self.compact()
 
@@ -1585,6 +1612,7 @@ class Agent:
           "edit_file": self.edit_file,
           "search_pdf": self.search_pdf,
           "query_sheet": self.query_sheet,
+          "inspect_geometry": self.inspect_geometry,
           "unit_audit": self.unit_audit,
       }.get(name)
       return (
@@ -1626,6 +1654,10 @@ class Agent:
     cmd = wrap_python_cmd(QUERY_SHEET_SCRIPT, self.path(path), sheet, str(max_rows))
     return await self.bash(cmd, timeout_sec=60)
 
+  async def inspect_geometry(self, path: str) -> str:
+    cmd = wrap_python_cmd(INSPECT_GEOMETRY_SCRIPT, self.path(path))
+    return await self.bash(cmd, timeout_sec=60)
+
   async def unit_audit(self, path: str) -> str:
     cmd = wrap_python_cmd(UNIT_AUDIT_SCRIPT, self.path(path))
     return await self.bash(cmd, timeout_sec=30)
@@ -1634,7 +1666,7 @@ class Agent:
     verifier = Agent(self.session)
     verifier.tools = [
         t for t in TOOLS
-        if t["function"]["name"] in ("bash", "read_file", "search_pdf", "query_sheet", "unit_audit")
+        if t["function"]["name"] in ("bash", "read_file", "search_pdf", "query_sheet", "inspect_geometry", "unit_audit")
     ]
     verifier.finish_margin = self.finish_margin
     verifier.messages = build_verifier_messages(

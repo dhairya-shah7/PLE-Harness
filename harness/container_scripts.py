@@ -16,11 +16,12 @@ def wrap_python_cmd(script: str, *args: str) -> str:
 
 
 PROFILE_SCRIPT = r'''
-import csv, json, os, re, sys, zipfile
+import csv, os, re, sys, zipfile
 import xml.etree.ElementTree as ET
 
 root = sys.argv[1] if len(sys.argv) > 1 else "."
 rev_re = re.compile(r"(?:rev(?:ision)?[\s._-]*([A-Z0-9]+)|_r(\d+))", re.I)
+sup_re = re.compile(r"superseded|(?:^|[\\/])(?:\d+_)?archive(?:[\\/]|$)", re.I)
 
 files = []
 for dirpath, dirnames, filenames in os.walk(root):
@@ -37,26 +38,34 @@ for dirpath, dirnames, filenames in os.walk(root):
     files.append((rel, sz, p))
 
 print(f"# Workspace Manifest ({len(files)} files)")
+
+superseded = [rel for rel, _, _ in files if sup_re.search(rel)]
+if superseded:
+  print("\n## Superseded / Archive Files [DO NOT USE]")
+  for rel in superseded[:30]:
+    print(f"- {rel} [SUPERSEDED - DO NOT USE]")
+
 revs = []
 for rel, sz, _ in files:
+  if sup_re.search(rel):
+    continue
   m = rev_re.search(rel)
   if m:
     revs.append((rel, m.group(1) or m.group(2)))
 if revs:
-  print("\n## Revision-Tagged Files (verify latest before using)")
+  print("\n## Active Revision-Tagged Files (verify latest before using)")
   for rel, rv in revs[:30]:
     print(f"- {rel} [REV={rv}]")
 
 print("\n## File Inventory")
 for rel, sz, p in files[:120]:
   ext = os.path.splitext(rel)[1].lower()
-  extra = ""
+  extra = " [SUPERSEDED - DO NOT USE]" if sup_re.search(rel) else ""
   if ext == ".csv":
     try:
       with open(p, "r", encoding="utf-8", errors="replace") as f:
-        r = csv.reader(f)
-        hdr = next(r, [])
-      extra = f" | cols={hdr[:8]}"
+        hdr = next(csv.reader(f), [])
+      extra += f" | cols={hdr[:8]}"
     except Exception:
       pass
   elif ext == ".xlsx":
@@ -64,7 +73,23 @@ for rel, sz, p in files[:120]:
       with zipfile.ZipFile(p) as z:
         wb = ET.fromstring(z.read("xl/workbook.xml"))
         sheets = [e.attrib.get("name", "") for e in wb.iter() if e.tag.endswith("sheet")]
-      extra = f" | sheets={sheets[:10]}"
+      extra += f" | sheets={sheets[:10]}"
+    except Exception:
+      pass
+  elif ext == ".docx":
+    try:
+      with zipfile.ZipFile(p) as z:
+        doc = ET.fromstring(z.read("word/document.xml"))
+        paras = []
+        for pel in doc.iter():
+          if pel.tag.endswith("}p"):
+            txt = "".join(t.text or "" for t in pel.iter() if t.tag.endswith("}t")).strip()
+            if txt:
+              paras.append(txt[:80])
+            if len(paras) >= 4:
+              break
+      if paras:
+        extra += f" | headings={paras}"
     except Exception:
       pass
   elif ext == ".pdf":
@@ -73,7 +98,7 @@ for rel, sz, p in files[:120]:
         data = f.read(2_000_000)
       pages = len(re.findall(rb"/Type\s*/Page\b", data))
       if pages:
-        extra = f" | ~pages={pages}"
+        extra += f" | ~pages={pages}"
     except Exception:
       pass
   print(f"- {rel} ({sz} B){extra}")
@@ -163,6 +188,62 @@ except Exception as e:
 '''
 
 
+INSPECT_GEOMETRY_SCRIPT = r'''
+import collections, os, sys
+
+path = sys.argv[1]
+ext = os.path.splitext(path)[1].lower()
+print(f"Geometry File: {path} (type={ext})")
+
+if ext == ".ifc":
+  try:
+    import ifcopenshell
+    model = ifcopenshell.open(path)
+    print(f"IFC Schema: {model.schema}")
+    storeys = [s.Name for s in model.by_type("IfcBuildingStorey")]
+    print(f"Storeys: {storeys}")
+    counts = collections.Counter(e.is_a() for e in model)
+    top = ", ".join(f"{k}:{v}" for k, v in counts.most_common(12))
+    print(f"Top Entity Counts: {top}")
+    pts = []
+    for p in model.by_type("IfcCartesianPoint"):
+      c = getattr(p, "Coordinates", None)
+      if c and len(c) >= 2:
+        pts.append((float(c[0]), float(c[1]), float(c[2]) if len(c) > 2 else 0.0))
+    if pts:
+      xs, ys, zs = zip(*pts)
+      print(f"Point Extents: X=[{min(xs):.3f}, {max(xs):.3f}], Y=[{min(ys):.3f}, {max(ys):.3f}], Z=[{min(zs):.3f}, {max(zs):.3f}] (n={len(pts)})")
+  except Exception as e:
+    print(f"IFC inspection error: {e}")
+elif ext == ".dxf":
+  try:
+    import ezdxf
+    from ezdxf import bbox
+    doc = ezdxf.readfile(path)
+    msp = doc.modelspace()
+    layers = [layer.dxf.name for layer in doc.layers]
+    counts = collections.Counter(e.dxftype() for e in msp)
+    print(f"DXF Version: {doc.dxfversion} | Layers ({len(layers)}): {layers[:20]}")
+    print(f"Modelspace Entities: {dict(counts.most_common(12))}")
+    ext_box = bbox.extents(msp)
+    if ext_box.has_data:
+      print(f"Extents: min={tuple(round(v, 3) for v in ext_box.extmin)}, max={tuple(round(v, 3) for v in ext_box.extmax)}")
+  except Exception as e:
+    print(f"DXF inspection error: {e}")
+elif ext == ".ply":
+  try:
+    import trimesh
+    mesh = trimesh.load(path, process=False)
+    print(f"PLY Bounds: {mesh.bounds.tolist() if hasattr(mesh, 'bounds') else 'N/A'}")
+    if hasattr(mesh, "vertices"):
+      print(f"Vertices: {len(mesh.vertices)}")
+  except Exception as e:
+    print(f"PLY inspection error: {e}")
+else:
+  print("Unsupported geometry extension; use .ifc, .dxf, or .ply.")
+'''
+
+
 UNIT_AUDIT_SCRIPT = r'''
 import ast, re, sys
 
@@ -209,7 +290,7 @@ else:
 
 
 DETERMINISTIC_GATE_SCRIPT = r'''
-import json, os, re, sys
+import json, os, re, sys, zipfile
 
 root = sys.argv[1] if len(sys.argv) > 1 else "."
 bad_tokens = re.compile(r"\b(TODO|TBD|FIXME|PLACEHOLDER)\b|nan\b|inf\b", re.I)
@@ -217,6 +298,8 @@ bad_tokens = re.compile(r"\b(TODO|TBD|FIXME|PLACEHOLDER)\b|nan\b|inf\b", re.I)
 deliverables = []
 empty_files = []
 flagged = []
+zip_issues = []
+zip_contents = []
 
 for dirpath, dirnames, filenames in os.walk(root):
   dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
@@ -233,7 +316,21 @@ for dirpath, dirnames, filenames in os.walk(root):
       empty_files.append(rel)
     deliverables.append((rel, sz))
     ext = os.path.splitext(rel)[1].lower()
-    if ext in (".md", ".txt", ".json", ".csv", ".py", ".yaml", ".yml") and sz < 512_000:
+    if ext == ".zip":
+      try:
+        with zipfile.ZipFile(p) as z:
+          infos = z.infolist()
+          if not infos:
+            zip_issues.append(f"{rel}: empty zip archive")
+          else:
+            names = [i.filename for i in infos]
+            zeros = [i.filename for i in infos if i.file_size == 0 and not i.is_dir()]
+            zip_contents.append((rel, names[:15]))
+            if zeros:
+              zip_issues.append(f"{rel}: 0-byte entries {zeros[:10]}")
+      except Exception as e:
+        zip_issues.append(f"{rel}: corrupt zip ({e})")
+    elif ext in (".md", ".txt", ".json", ".csv", ".py", ".yaml", ".yml") and sz < 512_000:
       try:
         txt = open(p, "r", encoding="utf-8", errors="replace").read()
         m = bad_tokens.search(txt)
@@ -245,11 +342,35 @@ for dirpath, dirnames, filenames in os.walk(root):
 print(f"Files in workspace: {len(deliverables)}")
 if empty_files:
   print(f"EMPTY_FILES: {empty_files[:10]}")
+if zip_contents:
+  for zrel, names in zip_contents:
+    print(f"ZIP_CONTENTS [{zrel}]: {names}")
+if zip_issues:
+  print(f"ZIP_ISSUES: {zip_issues}")
 if flagged:
   print(f"PLACEHOLDER_OR_NAN_HITS: {flagged[:10]}")
+
 cpath = os.path.join(root, "constraints.json")
 if os.path.exists(cpath):
-  print("constraints.json: PRESENT")
+  try:
+    cdata = json.loads(open(cpath, "r", encoding="utf-8").read())
+    items = cdata if isinstance(cdata, list) else cdata.get("constraints", cdata.get("items", []))
+    if isinstance(items, list):
+      statuses = {}
+      bad_items = []
+      for it in items:
+        if isinstance(it, dict):
+          st = str(it.get("status", "unknown")).lower()
+          statuses[st] = statuses.get(st, 0) + 1
+          if st in ("stale", "failed", "unresolved"):
+            bad_items.append(it.get("id") or it.get("name") or str(it)[:60])
+      print(f"constraints.json: PRESENT (statuses={statuses})")
+      if bad_items:
+        print(f"STALE_OR_FAILED_CONSTRAINTS: {bad_items[:10]}")
+    else:
+      print("constraints.json: PRESENT")
+  except Exception as e:
+    print(f"constraints.json: INVALID JSON ({e})")
 else:
-  print("constraints.json: MISSING (recommended to track hard limits)")
+  print("constraints.json: MISSING (recommended to track hard limits, sources & dependencies)")
 '''

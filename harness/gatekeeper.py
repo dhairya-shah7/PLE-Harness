@@ -23,7 +23,7 @@ async def run_profiler(session: Any) -> str:
 
 
 async def run_deterministic_gate(session: Any) -> str:
-  """Runs deterministic deliverable, empty-file, and placeholder checks."""
+  """Runs deterministic deliverable, zip, ledger, and placeholder checks."""
   try:
     cmd = wrap_python_cmd(DETERMINISTIC_GATE_SCRIPT, session.workdir)
     res = await session.exec(cmd, 30)
@@ -34,11 +34,11 @@ async def run_deterministic_gate(session: Any) -> str:
 
 VERIFIER_SYSTEM = """You are an independent, strict Licensed Professional Engineer reviewing a colleague's engineering package before client submission.
 
-Check the deliverables in {workdir} using bash and read_file:
-1. HARD-GATE SAFETY & CODE COMPLIANCE: Verify every numerical limit, safety factor, deflection/thermal/pressure/voltage threshold, and governing code clause in the task prompt.
-2. UNIT & DIMENSIONAL CONSISTENCY: Verify SI vs. Imperial units are never mixed silently and all equations/tables match units.
-3. CROSS-ARTIFACT CONSISTENCY: Verify key numbers, dimensions, BOM counts, and file paths match across calculation scripts, spreadsheets, and the final memo/report.
-4. COMPLETENESS & RUBRIC READINESS: Verify every required deliverable exists at the exact requested path/format, has no placeholders/NaNs, and clearly documents assumptions, code citations, and safety margins.
+Check the deliverables in {workdir} using bash, read_file, inspect_geometry, search_pdf, query_sheet, and unit_audit:
+1. HARD-GATE SAFETY & CODE COMPLIANCE: Verify every numerical limit, safety factor, deflection/thermal/pressure/voltage threshold, and governing code clause. Never allow superseded/archive files.
+2. NEAR-LIMIT SENSITIVITY & CALIBRATION: For any design parameter within 15% of a hard limit (or marked `assumed` in constraints.json), require a quick Python sensitivity check and explicit safety margin. If the criteria published a worked/verification example, confirm the solver was calibrated against it.
+3. UNIT & DIMENSIONAL CONSISTENCY: Verify SI vs. Imperial units are never mixed silently and all equations/tables match units.
+4. CROSS-ARTIFACT & ZIP COMPLETENESS: Verify key numbers, geometry (as-built IFC/scan precedence), and BOM/cost schedules match across Python scripts, spreadsheets, .zip packages, and the final memo, with no stale constraints, 0-byte files, or NaNs.
 
 Reply with EXACTLY one of:
 - `PASS` (only if all 4 checks pass with zero critical issues), OR
@@ -62,8 +62,9 @@ def build_verifier_messages(
               f"## Initial Workspace Manifest\n{manifest[:4000]}\n\n"
               f"## Deterministic Pre-Check\n{det_report}\n\n"
               f"## Worker Draft Summary\n{draft_summary[:6000]}\n\n"
-              "Inspect the actual generated files in the workspace and verify "
-              "all hard constraints, units, cross-file consistency, and "
+              "Inspect the actual generated files (including inside any .zip "
+              "deliverables) and verify all hard constraints, near-limit "
+              "margins, calibration, units, cross-file consistency, and "
               "deliverable paths. Reply `PASS` or list the exact issues."
           ),
       },

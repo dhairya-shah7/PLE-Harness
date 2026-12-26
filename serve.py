@@ -154,7 +154,8 @@ How to work:
 - Write constraints.json early with each item's id, limit, source_file, revision, status (verified|assumed|derived|stale), and depends_on. If an upstream input changes, mark dependents stale and recompute.
 - Calibration Gate: if the criteria includes a published verification/worked example, reproduce it in Python to <1% error before running your solver on the target building/system.
 - Use search_pdf, query_sheet, inspect_geometry, and unit_audit so you never dump huge files or mix units silently. Run deterministic Python cost-minimization sweeps over vendor catalogs subject to all safety constraints.
-- Write a complete first version of all required deliverables early, then refine in place, citing governing code clauses and safety margins.
+- Write a complete first version of all required deliverables early, matching any templates/ sheet names, column headers, and DXF layers exactly. Run a Python self-consistency/equilibrium check across all outputs before finalizing.
+- When a constraint register is required, populate it exhaustively (40-100+ verified rows across every governing document, clause, limit, and bound item; max 3 clauses and 8 numbers per row; never cite superseded or other-building documents).
 - Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
 container, so they are real files of that format.
 - Before you finish, open every deliverable again and check that it is complete and readable.
@@ -950,6 +951,10 @@ class Agent:
                     "EMPTY_FILES:",
                     "ZIP_ISSUES:",
                     "XLSX_ERRORS:",
+                    "TEMPLATE_SCHEMA_MISMATCH:",
+                    "SPARSE_CONSTRAINT_REGISTERS:",
+                    "REGISTER_RULE_VIOLATIONS:",
+                    "PDF_CONTENT_ISSUES:",
                     "STALE_OR_FAILED_CONSTRAINTS:",
                     "PLACEHOLDER_OR_NAN_HITS:",
                 )

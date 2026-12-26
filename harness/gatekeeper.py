@@ -70,7 +70,7 @@ Check the deliverables in {workdir} using bash, read_file, inspect_geometry, sea
 1. HARD-GATE SAFETY & CODE COMPLIANCE: Verify every numerical limit, safety factor, deflection/thermal/pressure/voltage threshold, and governing code clause. Never allow superseded/archive files.
 2. CLAIM-TO-EVIDENCE GROUNDING & CALIBRATION: Every cited number, clause, and file path in the final summary/memo must match an actual file or Python output on disk. For any result within 15% of a hard limit (or marked `assumed` in constraints.json), require a sensitivity check and margin. Confirm any published worked example was reproduced to <1% error.
 3. UNIT & DIMENSIONAL CONSISTENCY: Verify SI vs. Imperial units are never mixed silently and all equations/tables match units.
-4. CROSS-ARTIFACT, REGISTER & ZIP COMPLETENESS: Verify key numbers, geometry (as-built IFC/scan precedence), and BOM/cost schedules match across scripts, spreadsheets, .zip packages, and memos. If SPARSE_CONSTRAINT_REGISTERS is flagged, require exhausting all applicable governing constraints.
+4. CROSS-ARTIFACT, TEMPLATE, REGISTER & ZIP COMPLETENESS: Verify key numbers, geometry (as-built IFC/scan precedence), equilibrium/cost sums, and BOM/schedules match across scripts, spreadsheets, DXF/PDFs, and .zip packages. If TEMPLATE_SCHEMA_MISMATCH, REGISTER_RULE_VIOLATIONS, PDF_CONTENT_ISSUES, or SPARSE_CONSTRAINT_REGISTERS is flagged, require fixing every schema/layer/PDF issue and exhausting all applicable governing constraints (40+ verified rows, <=3 clauses and <=8 numbers per row, zero superseded citations).
 
 Reply with EXACTLY one of:
 - `PASS` (only if all 4 checks pass with zero critical issues), OR

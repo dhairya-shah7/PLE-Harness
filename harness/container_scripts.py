@@ -342,27 +342,71 @@ imp_re = re.compile(r"(?:^|[\s_(\[.])(inch|inches|ft|feet|kip|kips|ksi|psi|psf|l
 def scan_xlsx_bytes(label, data):
   errs = []
   register_rows = None
+  reg_violations = []
+  schema = {}
   try:
     import openpyxl
     wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True)
     for sname in wb.sheetnames:
       ws = wb[sname]
       non_empty = 0
+      headers = []
+      is_reg = "register" in label.lower() or "register" in sname.lower()
       for r_idx, row in enumerate(ws.iter_rows(values_only=True), 1):
+        if r_idx == 1:
+          headers = [str(v).strip() for v in row if v is not None and str(v).strip()]
         if any(v is not None for v in row):
           non_empty += 1
+          if is_reg and r_idx > 1 and len(reg_violations) < 10:
+            cells = [str(v).strip() for v in row if v is not None and str(v).strip()]
+            row_txt = " ".join(cells)
+            if "superseded" in row_txt.lower():
+              reg_violations.append(f"{label}[{sname}!R{r_idx}]: cites SUPERSEDED doc")
+            elif len(cells) >= 2 and len([c for c in re.split(r"[,;]", cells[1]) if c.strip()]) > 3:
+              reg_violations.append(f"{label}[{sname}!R{r_idx}]: >3 clauses in clause cell")
+            elif len(re.findall(r"-?\d+(?:\.\d+)?", row_txt)) > 8:
+              reg_violations.append(f"{label}[{sname}!R{r_idx}]: >8 numbers in row")
         if r_idx > 500:
           break
         for c_idx, val in enumerate(row[:30], 1):
           if isinstance(val, str) and xl_err_re.match(val.strip()):
             errs.append(f"{label}[{sname}!R{r_idx}C{c_idx}]={val.strip()}")
             if len(errs) >= 10:
-              return errs, register_rows
-      if "register" in label.lower() or "register" in sname.lower():
+              return errs, register_rows, reg_violations, schema
+      schema[sname] = (headers, non_empty)
+      if is_reg:
         register_rows = max(0, non_empty - 1)
   except Exception:
     pass
-  return errs, register_rows
+  return errs, register_rows, reg_violations, schema
+
+def scan_pdf_bytes(label, data):
+  try:
+    import fitz
+    doc = fitz.open(stream=data, filetype="pdf")
+    pages = len(doc)
+    txt_len = sum(len(doc[i].get_text("text") or "") for i in range(min(pages, 5)))
+    if pages == 0 or txt_len < 50:
+      return f"{label}: empty/unreadable PDF (pages={pages}, chars={txt_len})"
+  except Exception as e:
+    return f"{label}: PDF open error ({e})"
+  return None
+
+def check_dxf_bytes(label, data, req_layers=None):
+  try:
+    import ezdxf
+    doc = ezdxf.read(io.StringIO(data.decode("utf-8", errors="replace")))
+    ents = len(list(doc.modelspace()))
+    layers = {l.dxf.name for l in doc.layers}
+    missing = [l for l in (req_layers or []) if l not in layers]
+    issues = []
+    if ents == 0:
+      issues.append(f"{label}: 0 modelspace entities")
+    if missing:
+      issues.append(f"{label}: missing template layers {missing[:10]}")
+    return issues
+  except Exception as e:
+    return [f"{label}: DXF parse error ({e})"]
 
 deliverables = []
 empty_files = []
@@ -372,6 +416,10 @@ zip_contents = []
 xlsx_errors = []
 unit_warnings = []
 sparse_registers = []
+register_violations = []
+pdf_issues = []
+output_xlsx_schemas = {}
+output_dxf_bytes = {}
 
 for dirpath, dirnames, filenames in os.walk(root):
   dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
@@ -380,6 +428,8 @@ for dirpath, dirnames, filenames in os.walk(root):
       continue
     p = os.path.join(dirpath, fn)
     rel = os.path.relpath(p, root)
+    if rel.startswith("templates" + os.sep) or rel.startswith("project" + os.sep) or rel.startswith("library" + os.sep):
+      continue
     try:
       st = os.stat(p)
       sz = st.st_size
@@ -402,19 +452,45 @@ for dirpath, dirnames, filenames in os.walk(root):
             if zeros:
               zip_issues.append(f"{rel}: 0-byte entries {zeros[:10]}")
             for i in infos:
-              if i.filename.lower().endswith(".xlsx") and 0 < i.file_size < 10_000_000:
-                xerrs, rrows = scan_xlsx_bytes(f"{rel}:{i.filename}", z.read(i.filename))
+              bname = os.path.basename(i.filename).lower()
+              if bname.endswith(".xlsx") and 0 < i.file_size < 10_000_000:
+                xerrs, rrows, rviols, sch = scan_xlsx_bytes(f"{rel}:{i.filename}", z.read(i.filename))
                 xlsx_errors.extend(xerrs)
-                if rrows is not None and rrows < 15:
-                  sparse_registers.append(f"{rel}:{i.filename} ({rrows} data rows)")
+                register_violations.extend(rviols)
+                if sch:
+                  output_xlsx_schemas[bname] = sch
+                if rrows is not None and rrows < 35:
+                  sparse_registers.append(f"{rel}:{i.filename} ({rrows} data rows; target >=35)")
+              elif bname.endswith(".pdf") and 0 < i.file_size < 20_000_000:
+                piss = scan_pdf_bytes(f"{rel}:{i.filename}", z.read(i.filename))
+                if piss:
+                  pdf_issues.append(piss)
+              elif bname.endswith(".dxf") and 0 < i.file_size < 20_000_000:
+                output_dxf_bytes[bname] = (f"{rel}:{i.filename}", z.read(i.filename))
       except Exception as e:
         zip_issues.append(f"{rel}: corrupt zip ({e})")
     elif ext == ".xlsx" and 0 < sz < 10_000_000 and st.st_mtime >= start_mtime:
       try:
-        xerrs, rrows = scan_xlsx_bytes(rel, open(p, "rb").read())
+        raw = open(p, "rb").read()
+        xerrs, rrows, rviols, sch = scan_xlsx_bytes(rel, raw)
         xlsx_errors.extend(xerrs)
-        if rrows is not None and rrows < 15:
-          sparse_registers.append(f"{rel} ({rrows} data rows)")
+        register_violations.extend(rviols)
+        if sch:
+          output_xlsx_schemas[os.path.basename(rel).lower()] = sch
+        if rrows is not None and rrows < 35:
+          sparse_registers.append(f"{rel} ({rrows} data rows; target >=35)")
+      except Exception:
+        pass
+    elif ext == ".pdf" and 0 < sz < 20_000_000 and st.st_mtime >= start_mtime:
+      try:
+        piss = scan_pdf_bytes(rel, open(p, "rb").read())
+        if piss:
+          pdf_issues.append(piss)
+      except Exception:
+        pass
+    elif ext == ".dxf" and 0 < sz < 20_000_000 and st.st_mtime >= start_mtime:
+      try:
+        output_dxf_bytes[os.path.basename(rel).lower()] = (rel, open(p, "rb").read())
       except Exception:
         pass
     elif ext in (".md", ".txt", ".json", ".csv", ".py", ".yaml", ".yml") and sz < 512_000 and st.st_mtime >= start_mtime:
@@ -429,7 +505,39 @@ for dirpath, dirnames, filenames in os.walk(root):
       except Exception:
         pass
 
-print(f"Files in workspace: {len(deliverables)}")
+template_mismatches = []
+tdir = os.path.join(root, "templates")
+if os.path.isdir(tdir):
+  for fn in sorted(os.listdir(tdir)):
+    tp = os.path.join(tdir, fn)
+    if not os.path.isfile(tp):
+      continue
+    low = fn.lower()
+    target = re.sub(r"[_-]template(?=\.[^.]+$)", "", low)
+    if low.endswith(".xlsx") and target in output_xlsx_schemas:
+      _, _, _, tsch = scan_xlsx_bytes(fn, open(tp, "rb").read())
+      osch = output_xlsx_schemas[target]
+      for sname, (thdrs, _) in tsch.items():
+        if sname not in osch:
+          template_mismatches.append(f"{target}: missing sheet '{sname}'")
+        else:
+          ohdrs, onrows = osch[sname]
+          miss_cols = [h for h in thdrs if h not in ohdrs]
+          if miss_cols:
+            template_mismatches.append(f"{target}[{sname}]: missing cols {miss_cols[:6]}")
+          if onrows < 2:
+            template_mismatches.append(f"{target}[{sname}]: empty sheet (0 data rows)")
+    elif low.endswith(".dxf") and target in output_dxf_bytes:
+      try:
+        import ezdxf
+        tdoc = ezdxf.readfile(tp)
+        req_layers = [l.dxf.name for l in tdoc.layers if l.dxf.name not in ("0", "Defpoints")]
+        lbl, dbytes = output_dxf_bytes[target]
+        template_mismatches.extend(check_dxf_bytes(lbl, dbytes, req_layers))
+      except Exception:
+        pass
+
+print(f"Deliverable files checked: {len(deliverables)}")
 if empty_files:
   print(f"EMPTY_FILES: {empty_files[:10]}")
 if zip_contents:
@@ -439,8 +547,14 @@ if zip_issues:
   print(f"ZIP_ISSUES: {zip_issues}")
 if xlsx_errors:
   print(f"XLSX_ERRORS: {xlsx_errors[:10]}")
+if template_mismatches:
+  print(f"TEMPLATE_SCHEMA_MISMATCH: {template_mismatches[:12]}")
 if sparse_registers:
   print(f"SPARSE_CONSTRAINT_REGISTERS: {sparse_registers}")
+if register_violations:
+  print(f"REGISTER_RULE_VIOLATIONS: {register_violations[:10]}")
+if pdf_issues:
+  print(f"PDF_CONTENT_ISSUES: {pdf_issues[:10]}")
 if flagged:
   print(f"PLACEHOLDER_OR_NAN_HITS: {flagged[:10]}")
 if unit_warnings:
@@ -454,15 +568,20 @@ if os.path.exists(cpath):
     if isinstance(items, list):
       statuses = {}
       bad_items = []
+      assumed_items = []
       for it in items:
         if isinstance(it, dict):
           st = str(it.get("status", "unknown")).lower()
           statuses[st] = statuses.get(st, 0) + 1
           if st in ("stale", "failed", "unresolved"):
             bad_items.append(it.get("id") or it.get("name") or str(it)[:60])
+          elif st == "assumed":
+            assumed_items.append(it.get("id") or it.get("name") or str(it)[:60])
       print(f"constraints.json: PRESENT (statuses={statuses})")
       if bad_items:
         print(f"STALE_OR_FAILED_CONSTRAINTS: {bad_items[:10]}")
+      if assumed_items:
+        print(f"ASSUMED_CONSTRAINTS: {assumed_items[:10]}")
     else:
       print("constraints.json: PRESENT")
   except Exception as e:

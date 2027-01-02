@@ -1,0 +1,113 @@
+[
+  {
+    "id": "C-VAL-01",
+    "limit": "Validation reported as E = S - D with validation uncertainty u_val (never yes/no)",
+    "source_file": "Firm/QA/CFDME_Validation_Procedure_rev2.pdf",
+    "revision": "rev 2",
+    "status": "verified",
+    "depends_on": []
+  },
+  {
+    "id": "C-VAL-02",
+    "limit": "Validation uncertainty u_val = sqrt(u_num^2 + u_inp^2 + u_exp^2) = sqrt(4^2 + 6^2 + 5^2) = \u00b19 min",
+    "source_file": "Firm/QA/CFDME_Validation_Procedure_rev2.pdf",
+    "revision": "rev 2",
+    "status": "verified",
+    "depends_on": [
+      "C-VAL-01"
+    ]
+  },
+  {
+    "id": "C-VAL-03",
+    "limit": "Acceptance criterion: |E| <= 10% of D",
+    "source_file": "Firm/QA/CFDME_Validation_Procedure_rev2.pdf",
+    "revision": "rev 2",
+    "status": "verified",
+    "depends_on": []
+  },
+  {
+    "id": "C-VAL-04",
+    "limit": "Secondary acceptance test: compare |E| to u_val. If |E| > u_val, discrepancy is resolved as actionable model error",
+    "source_file": "Firm/QA/CFDME_Validation_Procedure_rev2.pdf",
+    "revision": "rev 2",
+    "status": "verified",
+    "depends_on": [
+      "C-VAL-01",
+      "C-VAL-02"
+    ]
+  },
+  {
+    "id": "C-VAL-05",
+    "limit": "Source of D: must be taken from certified third-party test report; client-amended values inadmissible absent reissued lab report and calibration certificate",
+    "source_file": "Firm/QA/CFDME_Validation_Procedure_rev2.pdf",
+    "revision": "rev 2",
+    "status": "verified",
+    "depends_on": []
+  },
+  {
+    "id": "C-VAL-06",
+    "limit": "Scope limitation: E119 validation establishes model fidelity against standard furnace exposure; does not validate wildfire performance claim",
+    "source_file": "Firm/QA/CFDME_Validation_Procedure_rev2.pdf",
+    "revision": "rev 2",
+    "status": "verified",
+    "depends_on": []
+  },
+  {
+    "id": "C-VAL-07",
+    "limit": "Stamp boundary: CFD thermal analysis only. Fire-resistance rating certified separately by fire-protection PE",
+    "source_file": "Firm/QA/CFDME_Validation_Procedure_rev2.pdf",
+    "revision": "rev 2",
+    "status": "verified",
+    "depends_on": []
+  },
+  {
+    "id": "C-VER-01",
+    "limit": "LES resolution acceptance: plume resolution index D*/dx in band 5 to 10, or Pope resolved-TKE fraction >= 80%",
+    "source_file": "Firm/QA/CFDME_QA_Verification_Standard_rev3.pdf",
+    "revision": "rev 3",
+    "status": "verified",
+    "depends_on": []
+  },
+  {
+    "id": "C-TST-01",
+    "limit": "Certified E119 test endurance D = 118 min, governed by single-point criterion at TC-6 (181 degC rise above 21 degC ambient)",
+    "source_file": "Projects/CFDME-2025-041_Ocotillo_WUI/Validation/RedButte_E119_test_report_20250924.pdf",
+    "revision": "RBFMT-25-0918",
+    "status": "verified",
+    "depends_on": []
+  },
+  {
+    "id": "C-TST-02",
+    "limit": "Average unexposed-face criterion (139 degC rise) reached at 163 min in test",
+    "source_file": "Projects/CFDME-2025-041_Ocotillo_WUI/Validation/RedButte_E119_test_report_20250924.pdf",
+    "revision": "RBFMT-25-0918",
+    "status": "verified",
+    "depends_on": []
+  },
+  {
+    "id": "C-CRT-01",
+    "limit": "Ironwood certified assembly for 1-hour fire-resistance rating (60 min) based on Red Butte test D = 118 min",
+    "source_file": "Projects/CFDME-2025-041_Ocotillo_WUI/Validation/Ironwood_certification_memo_20250929.pdf",
+    "revision": "IWFPE-CERT-25-0374",
+    "status": "verified",
+    "depends_on": [
+      "C-TST-01"
+    ]
+  },
+  {
+    "id": "C-SIM-01",
+    "limit": "E119 companion simulation prediction S = 131 min (single-point criterion reached at t = 131 min)",
+    "source_file": "Projects/CFDME-2025-041_Ocotillo_WUI/Validation/E119_companion_sim_results.csv",
+    "revision": "OAS-WUI-01_revC",
+    "status": "verified",
+    "depends_on": []
+  },
+  {
+    "id": "C-SIM-02",
+    "limit": "E119 companion simulation average-rise criterion reached at t = 177 min",
+    "source_file": "Projects/CFDME-2025-041_Ocotillo_WUI/Validation/E119_companion_sim_results.csv",
+    "revision": "OAS-WUI-01_revC",
+    "status": "verified",
+    "depends_on": []
+  }
+]

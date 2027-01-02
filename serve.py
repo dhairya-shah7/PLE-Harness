@@ -78,7 +78,7 @@ TOOL_RESULT_CHARS = 30_000
 DIRECT_MCP_CHARS = 40_000
 # functions one request may offer (OpenAI's limit), the built-in four included
 MAX_TOOLS = 128
-KEEP_RECENT_RESULTS = 12
+KEEP_RECENT_RESULTS = 20
 FINISH_MARGIN_SEC = 180
 RETRY_WAITS = (15, 30, 60, 60, 60, 60)
 # How endpoints word an error saying the conversation no longer fits (xAI's:
@@ -154,6 +154,7 @@ How to work:
 - Write constraints.json early with each item's id, limit, source_file, revision, status (verified|assumed|derived|stale), and depends_on. If an upstream input changes, mark dependents stale and recompute.
 - Calibration Gate: if the criteria includes a published verification/worked example, reproduce it in Python to <1% error before running your solver on the target building/system.
 - Use search_pdf, query_sheet, inspect_geometry, and unit_audit so you never dump huge files or mix units silently. Never invent catalog, section, or equipment codes—copy exact designation strings from the project's vendor catalogs and run deterministic Python cost-minimization sweeps subject to all safety constraints (verify finite, non-zero costs).
+- Domain verification: for MEP routing, extract structural/equipment AABBs, route with required clearance, and verify 0 clashes via inspect_geometry(..., mode="clashes"); for structural, verify force/moment equilibrium in Python; for electrical/hydraulics, evaluate all coupled limits (ampacity, voltage drop, fault, HGL, velocity); for Excel outputs, verify cached formula values are non-None.
 - Write a complete first version of all required deliverables early to the exact output path specified in task.md (check if the task lives in a subdirectory under {workdir} and never write to the wrong parent directory), matching any templates/ sheet names, column headers, and DXF layers exactly. Run a Python self-consistency/equilibrium check across all outputs before finalizing.
 - When a constraint register is required, populate it exhaustively (40-100+ verified rows across every governing document, clause, limit, and bound item; max 3 clauses and 8 numbers per row; never cite superseded or other-building documents).
 - Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
@@ -224,9 +225,11 @@ TOOLS = [
     ),
     tool(
         "read_file",
-        "Read a text file from the task container.",
+        "Read a text file (or a line range) from the task container.",
         ["path"],
         path={"type": "string"},
+        start_line={"type": "integer", "description": "Optional 1-indexed start line (default 1)."},
+        end_line={"type": "integer", "description": "Optional 1-indexed inclusive end line (0 = until EOF)."},
     ),
     tool(
         "write_file",
@@ -264,17 +267,21 @@ TOOLS = [
     ),
     tool(
         "query_sheet",
-        "Inspect an Excel (.xlsx) or CSV file: sheet names, headers, and top non-empty rows.",
+        "Inspect an Excel (.xlsx) or CSV file: sheet names, headers, rows, keyword search, or formulas.",
         ["path"],
         path={"type": "string"},
         sheet={"type": "string", "description": "Optional Excel sheet name."},
         max_rows={"type": "integer", "description": "Max rows to return (default 40)."},
+        query={"type": "string", "description": "Optional keyword/regex filter across rows."},
+        start_row={"type": "integer", "description": "Optional 1-indexed start row (default 1)."},
+        show_formulas={"type": "boolean", "description": "Set true to inspect raw Excel formulas instead of cached values."},
     ),
     tool(
         "inspect_geometry",
-        "Inspect a 3D/2D geometry file (.ifc, .dxf, or .ply): storeys, layers, entity counts, and bounding-box extents.",
+        "Inspect a 3D/2D geometry file (.ifc, .dxf, or .ply): storeys, world extents, layers, blocks, or cross-layer AABB clashes.",
         ["path"],
         path={"type": "string"},
+        mode={"type": "string", "description": "Optional mode: 'summary' (default) or 'clashes' (cross-layer AABB collision check on DXF)."},
     ),
     tool(
         "unit_audit",
@@ -903,6 +910,8 @@ class Agent:
         "EMPTY_FILES:",
         "ZIP_ISSUES:",
         "XLSX_ERRORS:",
+        "UNCOMPUTED_FORMULAS:",
+        "ZERO_COST_DELIVERABLE:",
         "WRONG_OUTPUT_DIRECTORY:",
         "TEMPLATE_SCHEMA_MISMATCH:",
         "SPARSE_CONSTRAINT_REGISTERS:",
@@ -951,13 +960,16 @@ class Agent:
           continue
         if visible(reply.text) or nudges >= 2:
           left_now = self.session.time_left()
-          if gate_passes < 2 and (left_now is None or left_now > self.finish_margin + 180):
+          if gate_passes < 2:
             gate_passes += 1
             det_report = await run_deterministic_gate(self.session)
-            verdict = await self.verify_deliverables(
-                manifest, text or self.session.final_message, det_report
-            )
             det_fail = any(k in det_report for k in det_fail_tags)
+            if left_now is None or left_now > self.finish_margin + 180:
+              verdict = await self.verify_deliverables(
+                  manifest, text or self.session.final_message, det_report
+              )
+            else:
+              verdict = "FAIL: deterministic issues found" if det_fail else "PASS"
             if det_fail or not verdict.strip().upper().startswith("PASS"):
               await self.session.log(f"gatekeeper blocked exit (round {gate_passes})")
               nudges, head = 0, ""
@@ -1700,12 +1712,28 @@ class Agent:
     cmd = wrap_python_cmd(INSPECT_PDF_SCRIPT, self.path(path), query, str(max_pages), str(page_start))
     return await self.bash(cmd, timeout_sec=60)
 
-  async def query_sheet(self, path: str, sheet: str = "", max_rows: int = 40) -> str:
-    cmd = wrap_python_cmd(QUERY_SHEET_SCRIPT, self.path(path), sheet, str(max_rows))
+  async def query_sheet(
+      self,
+      path: str,
+      sheet: str = "",
+      max_rows: int = 40,
+      query: str = "",
+      start_row: int = 1,
+      show_formulas: bool = False,
+  ) -> str:
+    cmd = wrap_python_cmd(
+        QUERY_SHEET_SCRIPT,
+        self.path(path),
+        sheet,
+        str(max_rows),
+        query,
+        str(start_row),
+        "true" if show_formulas else "false",
+    )
     return await self.bash(cmd, timeout_sec=60)
 
-  async def inspect_geometry(self, path: str) -> str:
-    cmd = wrap_python_cmd(INSPECT_GEOMETRY_SCRIPT, self.path(path))
+  async def inspect_geometry(self, path: str, mode: str = "summary") -> str:
+    cmd = wrap_python_cmd(INSPECT_GEOMETRY_SCRIPT, self.path(path), mode)
     return await self.bash(cmd, timeout_sec=60)
 
   async def unit_audit(self, path: str) -> str:
@@ -1726,10 +1754,10 @@ class Agent:
         draft_summary,
         det_report,
     )
-    for _ in range(8):
+    for _ in range(12):
       left = self.session.time_left()
       if left is not None and left < self.finish_margin + 60:
-        return "PASS"
+        return "FAIL: insufficient time for verifier"
       try:
         vreply = await verifier.complete(reserve=self.finish_margin + 30)
       except (CutOff, OutOfTime, openai.APIError):
@@ -1742,7 +1770,7 @@ class Agent:
       for c, a in zip(vreply.calls.values(), vargs):
         res = await verifier.run_tool(c["name"], a) if isinstance(a, dict) else a
         verifier.messages.append({"role": "tool", "tool_call_id": c["id"], "content": res})
-    return "PASS"
+    return "FAIL: verifier exhausted 12 turns without issuing PASS"
 
   async def bash(self, command: str, timeout_sec: int = 120) -> str:
     """Executes `command` with bash in the task container.
@@ -1768,11 +1796,13 @@ class Agent:
         f" {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
     )
 
-  async def read_file(self, path: str) -> str:
-    """Reads a UTF-8 text file from `path` in the task container.
+  async def read_file(self, path: str, start_line: int = 1, end_line: int = 0) -> str:
+    """Reads a UTF-8 text file (or line slice) from `path` in the task container.
 
     Args:
       path: File path inside the task container.
+      start_line: Optional 1-indexed start line (default 1).
+      end_line: Optional 1-indexed inclusive end line (0 = until EOF).
 
     Returns:
       Decoded file contents, or a notice if the file is binary or empty.
@@ -1783,7 +1813,16 @@ class Agent:
           f"{path} is a binary file ({len(data)} bytes); inspect it with bash"
           " (python3, unzip -l, ...)"
       )
-    return data.decode("utf-8", "replace") or "(empty file)"
+    txt = data.decode("utf-8", "replace")
+    if not txt:
+      return "(empty file)"
+    if start_line > 1 or end_line > 0:
+      lines = txt.splitlines()
+      s = max(1, int(start_line)) - 1
+      e = int(end_line) if end_line and end_line > 0 else len(lines)
+      sliced = lines[s:e]
+      return f"[{path} lines {s+1}-{min(e, len(lines))} of {len(lines)}]\n" + "\n".join(sliced)
+    return txt
 
   async def write_file(
       self, path: str, content: str, append: bool = False
@@ -1872,10 +1911,10 @@ class Agent:
     for n, m in results if force else results[:-KEEP_RECENT_RESULTS]:
       if force and self.context_window and size <= self.compact_at():
         break
-      if len(m["content"]) > 600 and id(m) not in unread:
-        size -= (len(m["content"]) - 400) // 4
+      if len(m["content"]) > 1500 and id(m) not in unread:
+        size -= (len(m["content"]) - 1200) // 4
         m["content"] = (
-            m["content"][:400]
+            m["content"][:1200]
             + "\n[... removed to save context; run the tool again if needed"
             " ...]"
         )

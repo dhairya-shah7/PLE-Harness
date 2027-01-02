@@ -11,23 +11,34 @@ from harness.container_scripts import (
 )
 
 STATE_ANCHOR_SCRIPT = r'''
-import os, subprocess
+import os, subprocess, sys
+root = sys.argv[1] if len(sys.argv) > 1 else "."
+task_root = root
+if not os.path.exists(os.path.join(root, "task.md")) and not os.path.isdir(os.path.join(root, "templates")):
+  for d in sorted(os.listdir(root)):
+    dp = os.path.join(root, d)
+    if os.path.isdir(dp) and (os.path.exists(os.path.join(dp, "task.md")) or os.path.isdir(os.path.join(dp, "templates"))):
+      task_root = dp
+      break
 print("## Pinned Task State Anchor")
-cpath = "constraints.json"
-if os.path.exists(cpath):
-  try:
-    txt = open(cpath, "r", encoding="utf-8", errors="replace").read()
-    print(f"### constraints.json ({len(txt)} B)\n{txt[:3000]}")
-  except Exception:
-    pass
+print(f"Workdir: {root} | Task Root: {task_root}")
+for base in (task_root, root):
+  cpath = os.path.join(base, "constraints.json")
+  if os.path.exists(cpath):
+    try:
+      txt = open(cpath, "r", encoding="utf-8", errors="replace").read()
+      print(f"### {cpath} ({len(txt)} B)\n{txt[:12000]}")
+      break
+    except Exception:
+      pass
 if os.path.exists("/tmp/.ple_start"):
   try:
     out = subprocess.check_output(
-        ["find", ".", "-maxdepth", "3", "-type", "f", "-newer", "/tmp/.ple_start"],
+        ["find", root, "-maxdepth", "4", "-type", "f", "-newer", "/tmp/.ple_start"],
         text=True, stderr=subprocess.DEVNULL
     ).strip()
     if out:
-      print(f"### Files Created/Modified So Far\n{out[:2000]}")
+      print(f"### Files Created/Modified So Far\n{out[:3000]}")
   except Exception:
     pass
 '''
@@ -47,7 +58,7 @@ async def run_profiler(session: Any) -> str:
 async def get_state_anchor(session: Any) -> str:
   """Reads pinned constraints.json and modified files to prevent Compaction Cliff."""
   try:
-    cmd = wrap_python_cmd(STATE_ANCHOR_SCRIPT)
+    cmd = wrap_python_cmd(STATE_ANCHOR_SCRIPT, session.workdir)
     res = await session.exec(cmd, 15)
     return (res.get("output") or "").strip()
   except Exception:
@@ -69,8 +80,8 @@ VERIFIER_SYSTEM = """You are an independent, strict Licensed Professional Engine
 Check the deliverables in {workdir} using bash, read_file, inspect_geometry, search_pdf, query_sheet, and unit_audit:
 1. HARD-GATE SAFETY & CODE COMPLIANCE: Verify every numerical limit, safety factor, deflection/thermal/pressure/voltage threshold, and governing code clause. Never allow superseded/archive files.
 2. CLAIM-TO-EVIDENCE GROUNDING & CALIBRATION: Every cited number, clause, and file path in the final summary/memo must match an actual file or Python output on disk. For any result within 15% of a hard limit (or marked `assumed` in constraints.json), require a sensitivity check and margin. Confirm any published worked example was reproduced to <1% error.
-3. UNIT & DIMENSIONAL CONSISTENCY: Verify SI vs. Imperial units are never mixed silently and all equations/tables match units.
-4. CROSS-ARTIFACT, TEMPLATE, REGISTER & ZIP COMPLETENESS: Verify key numbers, geometry (as-built IFC/scan precedence), equilibrium/cost sums, and BOM/schedules match across scripts, spreadsheets, DXF/PDFs, and .zip packages. If TEMPLATE_SCHEMA_MISMATCH, REGISTER_RULE_VIOLATIONS, PDF_CONTENT_ISSUES, or SPARSE_CONSTRAINT_REGISTERS is flagged, require fixing every schema/layer/PDF issue and exhausting all applicable governing constraints (40+ verified rows, <=3 clauses and <=8 numbers per row, zero superseded citations).
+3. UNIT, PHYSICS & DOMAIN CONSISTENCY: Verify SI vs. Imperial units are never mixed silently. For MEP routing, require 0 spatial clashes (`inspect_geometry(..., mode="clashes")`). For structural, require equilibrium (sum of reactions = applied load) and finite catalog costs. For electrical/hydraulics, require all coupled limits (ampacity/voltage drop/fault/HGL/velocity) evaluated. For Excel outputs, reject UNCOMPUTED_FORMULAS or ZERO_COST_DELIVERABLE.
+4. CROSS-ARTIFACT, TEMPLATE, REGISTER & ZIP COMPLETENESS: Verify key numbers, geometry (as-built IFC/scan precedence), equilibrium/cost sums, and BOM/schedules match across scripts, spreadsheets, DXF/PDFs, and .zip packages. If WRONG_OUTPUT_DIRECTORY, TEMPLATE_SCHEMA_MISMATCH, REGISTER_RULE_VIOLATIONS, PDF_CONTENT_ISSUES, or SPARSE_CONSTRAINT_REGISTERS is flagged, require fixing every schema/layer/PDF issue and exhausting all applicable governing constraints (40+ verified rows, <=3 clauses and <=8 numbers per row, zero superseded citations).
 
 Reply with EXACTLY one of:
 - `PASS` (only if all 4 checks pass with zero critical issues), OR

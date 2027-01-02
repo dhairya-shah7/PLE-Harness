@@ -174,35 +174,58 @@ else:
 
 
 QUERY_SHEET_SCRIPT = r'''
-import csv, sys
+import csv, re, sys
 
 path = sys.argv[1]
 sheet_name = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else None
-max_rows = int(sys.argv[3]) if len(sys.argv) > 3 else 40
+max_rows = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else 40
+query = sys.argv[4] if len(sys.argv) > 4 else ""
+start_row = int(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] else 1
+show_formulas = (sys.argv[6].lower() == "true") if len(sys.argv) > 6 and sys.argv[6] else False
+
+def fmt_row(row):
+  vals = list(row[:30])
+  extra = f" (+{len(row)-30} cols)" if len(row) > 30 else ""
+  return f"{vals}{extra}"
 
 if path.lower().endswith(".csv"):
+  pat = re.compile(re.escape(query), re.I) if query else None
+  shown = 0
   with open(path, "r", encoding="utf-8", errors="replace") as f:
     reader = csv.reader(f)
     for i, row in enumerate(reader, 1):
-      if i > max_rows:
-        print(f"... (truncated at {max_rows} rows)")
+      if i < start_row:
+        continue
+      if pat and not pat.search(" ".join(str(v) for v in row)):
+        continue
+      print(f"R{i}: {fmt_row(row)}")
+      shown += 1
+      if shown >= max_rows:
+        print(f"... (truncated at {max_rows} shown rows)")
         break
-      print(f"R{i}: {row[:15]}")
   sys.exit(0)
 
 try:
   import openpyxl
-  wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+  wb = openpyxl.load_workbook(path, data_only=not show_formulas, read_only=True)
   print(f"Sheets: {wb.sheetnames}")
   target = sheet_name if sheet_name in wb.sheetnames else wb.sheetnames[0]
   ws = wb[target]
-  print(f"--- Sheet: {target} ---")
+  print(f"--- Sheet: {target} (rows={ws.max_row}, cols={ws.max_column}, formulas={show_formulas}) ---")
+  pat = re.compile(re.escape(query), re.I) if query else None
+  shown = 0
   for i, row in enumerate(ws.iter_rows(values_only=True), 1):
-    if i > max_rows:
-      print(f"... (truncated at {max_rows} rows)")
+    if i < start_row:
+      continue
+    if not any(v is not None for v in row):
+      continue
+    if pat and i > 1 and not pat.search(" ".join(str(v) for v in row if v is not None)):
+      continue
+    print(f"R{i}: {fmt_row(row)}")
+    shown += 1
+    if shown >= max_rows:
+      print(f"... (truncated at {max_rows} shown rows)")
       break
-    if any(v is not None for v in row):
-      print(f"R{i}: {[v for v in row[:15]]}")
 except Exception as e:
   print(f"Sheet inspection error: {e}")
 '''
@@ -212,8 +235,33 @@ INSPECT_GEOMETRY_SCRIPT = r'''
 import collections, os, sys
 
 path = sys.argv[1]
+mode = (sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else "summary").lower()
 ext = os.path.splitext(path)[1].lower()
-print(f"Geometry File: {path} (type={ext})")
+print(f"Geometry File: {path} (type={ext}, mode={mode})")
+
+def aabb_overlap(a, b):
+  return (a[0] < b[3] and a[3] > b[0] and a[1] < b[4] and a[4] > b[1] and a[2] < b[5] and a[5] > b[2])
+
+def find_clashes(boxes):
+  # boxes: list of (label, group, (xmin, ymin, zmin, xmax, ymax, zmax))
+  boxes.sort(key=lambda x: x[2][0])
+  clashes = []
+  for i in range(len(boxes)):
+    li, gi, bi = boxes[i]
+    for j in range(i + 1, len(boxes)):
+      lj, gj, bj = boxes[j]
+      if bj[0] >= bi[3]:
+        break
+      if gi == gj:
+        continue
+      if aabb_overlap(bi, bj):
+        dx = min(bi[3], bj[3]) - max(bi[0], bj[0])
+        dy = min(bi[4], bj[4]) - max(bi[1], bj[1])
+        dz = min(bi[5], bj[5]) - max(bi[2], bj[2])
+        pen = min(dx, dy, dz)
+        clashes.append((pen, li, lj, bi[:3], bj[:3]))
+  clashes.sort(reverse=True, key=lambda x: x[0])
+  return clashes
 
 if ext == ".ifc":
   try:
@@ -229,11 +277,25 @@ if ext == ".ifc":
     print(f"Storeys (Name, Elevation): {storeys}")
     counts = collections.Counter(e.is_a() for e in model)
     print(f"Top Entity Counts: {', '.join(f'{k}:{v}' for k, v in counts.most_common(12))}")
-    for cls in ("IfcWall", "IfcSlab", "IfcPipeSegment", "IfcDuctSegment", "IfcCableCarrierSegment"):
+    classes = ("IfcWall", "IfcSlab", "IfcColumn", "IfcBeam", "IfcFooting", "IfcSpace", "IfcPipeSegment", "IfcDuctSegment", "IfcCableCarrierSegment", "IfcDistributionElement", "IfcFlowTerminal")
+    for cls in classes:
       elems = model.by_type(cls)
       if elems:
         names = [getattr(e, "Name", None) or getattr(e, "Tag", None) or e.is_a() for e in elems[:8]]
         print(f"{cls} ({len(elems)}): sample={names}")
+    # World-space placement origins if util.placement is available
+    try:
+      import ifcopenshell.util.placement as ip_place
+      wpts = []
+      for p in model.by_type("IfcProduct"):
+        if getattr(p, "ObjectPlacement", None):
+          m = ip_place.get_local_placement(p.ObjectPlacement)
+          wpts.append((float(m[0][3]), float(m[1][3]), float(m[2][3])))
+      if wpts:
+        xs, ys, zs = zip(*wpts)
+        print(f"World Placement Extents: X=[{min(xs):.3f}, {max(xs):.3f}], Y=[{min(ys):.3f}, {max(ys):.3f}], Z=[{min(zs):.3f}, {max(zs):.3f}] (n={len(wpts)})")
+    except Exception:
+      pass
     pts = []
     for p in model.by_type("IfcCartesianPoint"):
       c = getattr(p, "Coordinates", None)
@@ -241,7 +303,7 @@ if ext == ".ifc":
         pts.append((float(c[0]), float(c[1]), float(c[2]) if len(c) > 2 else 0.0))
     if pts:
       xs, ys, zs = zip(*pts)
-      print(f"Point Extents: X=[{min(xs):.3f}, {max(xs):.3f}], Y=[{min(ys):.3f}, {max(ys):.3f}], Z=[{min(zs):.3f}, {max(zs):.3f}] (n={len(pts)})")
+      print(f"Local CartesianPoint Extents: X=[{min(xs):.3f}, {max(xs):.3f}], Y=[{min(ys):.3f}, {max(ys):.3f}], Z=[{min(zs):.3f}, {max(zs):.3f}] (n={len(pts)})")
   except Exception as e:
     print(f"IFC inspection error: {e}")
 elif ext == ".dxf":
@@ -252,8 +314,13 @@ elif ext == ".dxf":
     msp = doc.modelspace()
     layers = [layer.dxf.name for layer in doc.layers]
     counts = collections.Counter(e.dxftype() for e in msp)
-    print(f"DXF Version: {doc.dxfversion} | Layers ({len(layers)}): {layers[:25]}")
+    layer_counts = collections.Counter(e.dxf.layer for e in msp)
+    print(f"DXF Version: {doc.dxfversion} | Layers ({len(layers)}): {layers[:30]}")
     print(f"Modelspace Entities: {dict(counts.most_common(12))}")
+    print(f"Per-Layer Counts: {dict(layer_counts.most_common(20))}")
+    inserts = collections.Counter(e.dxf.name for e in msp if e.dxftype() == "INSERT")
+    if inserts:
+      print(f"INSERT Blocks: {dict(inserts.most_common(15))}")
     texts = []
     for e in msp:
       if e.dxftype() in ("TEXT", "MTEXT"):
@@ -268,6 +335,22 @@ elif ext == ".dxf":
     ext_box = bbox.extents(msp)
     if ext_box.has_data:
       print(f"Extents: min={tuple(round(v, 3) for v in ext_box.extmin)}, max={tuple(round(v, 3) for v in ext_box.extmax)}")
+    if mode == "clashes":
+      boxes = []
+      for idx, e in enumerate(msp):
+        if e.dxftype() in ("TEXT", "MTEXT", "DIMENSION"):
+          continue
+        try:
+          eb = bbox.extents([e])
+          if eb.has_data:
+            mn, mx = eb.extmin, eb.extmax
+            boxes.append((f"{e.dxf.layer}:{e.dxftype()}#{idx}", e.dxf.layer, (mn.x, mn.y, mn.z - 0.1, mx.x, mx.y, mx.z + 0.1)))
+        except Exception:
+          pass
+      cl = find_clashes(boxes)
+      print(f"Cross-Layer AABB Clashes: {len(cl)}")
+      for pen, l1, l2, p1, p2 in cl[:15]:
+        print(f"  CLASH pen={pen:.3f}: {l1} {tuple(round(v,2) for v in p1)} <-> {l2} {tuple(round(v,2) for v in p2)}")
   except Exception as e:
     print(f"DXF inspection error: {e}")
 elif ext == ".ply":
@@ -421,22 +504,35 @@ def match_corpus_doc(doc_str):
 
 def scan_xlsx_bytes(label, data):
   errs = []
+  uncomputed = []
+  zero_costs = []
   register_rows = None
   reg_violations = []
   schema = {}
   try:
     import openpyxl
-    wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True)
-    for sname in wb.sheetnames:
-      ws = wb[sname]
+    wb_val = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True)
+    wb_f = openpyxl.load_workbook(io.BytesIO(data), data_only=False, read_only=True)
+    for sname in wb_val.sheetnames:
+      ws = wb_val[sname]
+      ws_f = wb_f[sname] if sname in wb_f.sheetnames else None
       non_empty = 0
       headers = []
-      is_reg = "register" in label.lower() or "register" in sname.lower()
+      is_reg = (sname.lower() == "register") or ("constraint" in label.lower() and "register" in sname.lower())
+      is_cost = sname.lower() == "cost"
+      cost_nums = []
+      f_rows = list(ws_f.iter_rows(values_only=True, max_row=150, max_col=20)) if ws_f else []
       for r_idx, row in enumerate(ws.iter_rows(values_only=True), 1):
-        if r_idx == 1:
-          headers = [str(v).strip() for v in row if v is not None and str(v).strip()]
+        if not headers and r_idx <= 10:
+          str_cells = [str(v).strip() for v in row if isinstance(v, str) and str(v).strip()]
+          if len(str_cells) >= 2:
+            headers = [str(v).strip() for v in row if v is not None and str(v).strip()]
         if any(v is not None for v in row):
           non_empty += 1
+          if is_cost and r_idx > 1:
+            for val in row[:10]:
+              if isinstance(val, (int, float)) and not isinstance(val, bool):
+                cost_nums.append(float(val))
           if is_reg and r_idx > 1 and len(reg_violations) < 12:
             cells = [str(v).strip() for v in row if v is not None and str(v).strip()]
             row_txt = " ".join(cells)
@@ -461,16 +557,20 @@ def scan_xlsx_bytes(label, data):
         if r_idx > 500:
           break
         for c_idx, val in enumerate(row[:30], 1):
-          if isinstance(val, str) and xl_err_re.match(val.strip()):
+          if isinstance(val, str) and xl_err_re.match(val.strip()) and len(errs) < 10:
             errs.append(f"{label}[{sname}!R{r_idx}C{c_idx}]={val.strip()}")
-            if len(errs) >= 10:
-              return errs, register_rows, reg_violations, schema
+          if val is None and r_idx <= len(f_rows) and c_idx <= len(f_rows[r_idx - 1]):
+            fval = f_rows[r_idx - 1][c_idx - 1]
+            if isinstance(fval, str) and fval.startswith("=") and len(uncomputed) < 10:
+              uncomputed.append(f"{label}[{sname}!R{r_idx}C{c_idx}]={fval[:30]}")
       schema[sname] = (headers, non_empty)
       if is_reg:
-        register_rows = max(0, non_empty - 1)
+        register_rows = max(0, non_empty - 1) if register_rows is None else max(register_rows, non_empty - 1)
+      if is_cost and non_empty > 1 and (not cost_nums or max(cost_nums) <= 0.0):
+        zero_costs.append(f"{label}[{sname}]: total/cost values <= 0")
   except Exception:
     pass
-  return errs, register_rows, reg_violations, schema
+  return errs, uncomputed, zero_costs, register_rows, reg_violations, schema
 
 def scan_pdf_bytes(label, data):
   try:
@@ -506,6 +606,8 @@ flagged = []
 zip_issues = []
 zip_contents = []
 xlsx_errors = []
+uncomputed_formulas = []
+zero_costs = []
 unit_warnings = []
 sparse_registers = []
 register_violations = []
@@ -546,8 +648,10 @@ for dirpath, dirnames, filenames in os.walk(root):
             for i in infos:
               bname = os.path.basename(i.filename).lower()
               if bname.endswith(".xlsx") and 0 < i.file_size < 10_000_000:
-                xerrs, rrows, rviols, sch = scan_xlsx_bytes(f"{rel}:{i.filename}", z.read(i.filename))
+                xerrs, uforms, zc, rrows, rviols, sch = scan_xlsx_bytes(f"{rel}:{i.filename}", z.read(i.filename))
                 xlsx_errors.extend(xerrs)
+                uncomputed_formulas.extend(uforms)
+                zero_costs.extend(zc)
                 register_violations.extend(rviols)
                 if sch:
                   output_xlsx_schemas[bname] = sch
@@ -564,8 +668,10 @@ for dirpath, dirnames, filenames in os.walk(root):
     elif ext == ".xlsx" and 0 < sz < 10_000_000 and st.st_mtime >= start_mtime:
       try:
         raw = open(p, "rb").read()
-        xerrs, rrows, rviols, sch = scan_xlsx_bytes(rel, raw)
+        xerrs, uforms, zc, rrows, rviols, sch = scan_xlsx_bytes(rel, raw)
         xlsx_errors.extend(xerrs)
+        uncomputed_formulas.extend(uforms)
+        zero_costs.extend(zc)
         register_violations.extend(rviols)
         if sch:
           output_xlsx_schemas[os.path.basename(rel).lower()] = sch
@@ -613,8 +719,12 @@ if os.path.isdir(tdir):
       continue
     low = fn.lower()
     target = re.sub(r"[_-]template(?=\.[^.]+$)", "", low)
-    if low.endswith(".xlsx") and target in output_xlsx_schemas:
-      _, _, _, tsch = scan_xlsx_bytes(fn, open(tp, "rb").read())
+    if low.endswith(".xlsx"):
+      if target not in output_xlsx_schemas:
+        if output_xlsx_schemas or output_dxf_bytes:
+          template_mismatches.append(f"{target}: missing expected deliverable")
+        continue
+      _, _, _, _, _, tsch = scan_xlsx_bytes(fn, open(tp, "rb").read())
       osch = output_xlsx_schemas[target]
       for sname, (thdrs, _) in tsch.items():
         if sname not in osch:
@@ -646,6 +756,10 @@ if zip_issues:
   print(f"ZIP_ISSUES: {zip_issues}")
 if xlsx_errors:
   print(f"XLSX_ERRORS: {xlsx_errors[:10]}")
+if uncomputed_formulas:
+  print(f"UNCOMPUTED_FORMULAS: {uncomputed_formulas[:10]}")
+if zero_costs:
+  print(f"ZERO_COST_DELIVERABLE: {zero_costs[:10]}")
 if wrong_output_dir:
   print(f"WRONG_OUTPUT_DIRECTORY: {wrong_output_dir}")
 if template_mismatches:
@@ -661,7 +775,7 @@ if flagged:
 if unit_warnings:
   print(f"UNIT_AUDIT_WARNINGS: {unit_warnings[:10]}")
 
-cpath = os.path.join(root, "constraints.json")
+cpath = next((os.path.join(b, "constraints.json") for b in (task_root, root) if os.path.exists(os.path.join(b, "constraints.json"))), os.path.join(task_root, "constraints.json"))
 if os.path.exists(cpath):
   try:
     cdata = json.loads(open(cpath, "r", encoding="utf-8").read())
